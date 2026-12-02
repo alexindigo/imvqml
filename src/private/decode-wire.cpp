@@ -11,7 +11,7 @@
 
 namespace Imv {
 namespace {
-constexpr int ReportHeader = 40;
+constexpr int ReportHeader = 56;
 constexpr int MaxDetail = 1024;
 } // namespace
 
@@ -29,7 +29,9 @@ bool DecodeSpec::validPosition(double position) {
 
 bool SourceInfo::valid() const {
     return !format.isEmpty() && format.size() <= 16 && size.width() > 0 && size.height() > 0 &&
-           qint64(size.width()) * size.height() <= MaxSourcePixels && frames >= 1 && loop >= 0;
+           qint64(size.width()) * size.height() <= MaxSourcePixels && frames >= 1 && loop >= 0 &&
+           coverage.width() > 0 && coverage.width() <= 1 && coverage.height() > 0 &&
+           coverage.height() <= 1;
 }
 
 qint64 rgbaBytes(QSize size) {
@@ -70,6 +72,10 @@ QByteArray encode(const DecodeReport &report) {
                           qint32(report.layout),       report.delay};
     QByteArray output(ReportHeader, Qt::Uninitialized);
     qToLittleEndian<qint32>(fields, std::size(fields), output.data());
+    qToLittleEndian(std::bit_cast<quint64>(double(report.source.coverage.width())),
+                    output.data() + 40);
+    qToLittleEndian(std::bit_cast<quint64>(double(report.source.coverage.height())),
+                    output.data() + 48);
     output.append(format);
     output.append(report.detail.toUtf8().left(MaxDetail));
     return output;
@@ -78,7 +84,7 @@ QByteArray encode(const DecodeReport &report) {
 bool decode(QByteArrayView bytes, DecodeReport &report) {
     if (bytes.size() < ReportHeader || bytes.size() > ReportHeader + 16 + MaxDetail)
         return false;
-    qint32 fields[ReportHeader / 4];
+    qint32 fields[10];
     qFromLittleEndian<qint32>(bytes.data(), std::size(fields), fields);
     const auto [code, sw, sh, frames, loop, ow, oh, nameSize, layout, delay] = fields;
     if (code < 0 || code > int(DecodeCode::Output) || nameSize < 0 || nameSize > 16 ||
@@ -86,13 +92,15 @@ bool decode(QByteArrayView bytes, DecodeReport &report) {
         bytes.size() - ReportHeader - nameSize > MaxDetail || layout < DecodeReport::Single ||
         layout > DecodeReport::Stream || delay < 0)
         return false;
-    report = {
-        DecodeCode(code),
-        {QString::fromLatin1(bytes.sliced(ReportHeader, nameSize)), QSize(sw, sh), frames, loop},
-        QSize(ow, oh),
-        QString::fromUtf8(bytes.sliced(ReportHeader + nameSize)),
-        DecodeReport::Layout(layout),
-        delay};
+    report = {DecodeCode(code),
+              {QString::fromLatin1(bytes.sliced(ReportHeader, nameSize)), QSize(sw, sh), frames,
+               loop,
+               QSizeF(std::bit_cast<double>(qFromLittleEndian<quint64>(bytes.data() + 40)),
+                      std::bit_cast<double>(qFromLittleEndian<quint64>(bytes.data() + 48)))},
+              QSize(ow, oh),
+              QString::fromUtf8(bytes.sliced(ReportHeader + nameSize)),
+              DecodeReport::Layout(layout),
+              delay};
     if (report.code != DecodeCode::Ok)
         return !report.detail.isEmpty() && report.source.format.isEmpty() &&
                report.output == QSize(0, 0) && layout == DecodeReport::Single && delay == 0;

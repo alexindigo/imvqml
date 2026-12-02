@@ -9,6 +9,7 @@
 #include <QQmlEngine>
 #include <QQuickImageProvider>
 #include <QQuickItem>
+#include <QQuickItemGrabResult>
 #include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -27,6 +28,8 @@ private slots:
     void explicitQueueFull();
     void transientAsyncProviderJob();
     void masks();
+    void coverGeometry_data();
+    void coverGeometry();
     void tile_data();
     void tile();
     void alphaTint();
@@ -509,6 +512,86 @@ void ItemTest::masks() {
     QCOMPARE(circle + '|' + rounded, clipped + '|' + clipped);
     item.setRadius(0);
     QTRY_COMPARE(sample(), square);
+}
+
+void ItemTest::coverGeometry_data() {
+    QTest::addColumn<bool>("panoramic");
+    QTest::newRow("fractional-texel") << false;
+    QTest::newRow("downscaled-panorama") << true;
+}
+
+void ItemTest::coverGeometry() {
+    QFETCH(bool, panoramic);
+    using Imv::ImvImage;
+    QQuickWindow window;
+    window.resize(480, 320);
+    window.setColor(Qt::red);
+    ImvImage item(window.contentItem());
+    item.setFillMode(ImvImage::Cover);
+
+    QImage source(panoramic ? QSize(2401, 253) : QSize(60, 45), QImage::Format_RGB32);
+    source.fill(Qt::white);
+    const int edge = panoramic ? 1311 : 20;
+    for (int y = 0; y < source.height(); ++y)
+        for (int x = 0; x < source.width(); ++x)
+            if ((panoramic ? x : y) < edge)
+                source.setPixelColor(x, y, Qt::black);
+    QBuffer encoded;
+    QVERIFY(encoded.open(QIODevice::WriteOnly));
+    QVERIFY(source.save(&encoded, "PNG"));
+    const QSize initial = panoramic ? QSize(480, 240) : QSize(480, 320);
+    item.setSize(initial);
+    item.setBytes(encoded.data());
+    window.show();
+    QTRY_VERIFY(window.isExposed());
+    // The small image scales 8x; a 2.5-texel crop puts the unresized
+    // boundary at y=140. The panorama needs downsampling but must retain
+    // detail in the narrow central strip, including after an aspect resize.
+    const auto resized = initial + QSize(panoramic ? 30 : 68, -12);
+    for (const auto viewport : {initial, initial + QSize(2, 0), resized}) {
+        QSignalSpy status(&item, &ImvImage::statusChanged);
+        item.setSize(viewport);
+        if (viewport == resized) {
+            // Loading starts in a later polish pass. Ready may still refer
+            // to the previous texture immediately after the resize.
+            QTRY_VERIFY(!status.isEmpty());
+        }
+        QTRY_COMPARE(item.status(), ImvImage::Ready);
+        const auto capture = item.grabToImage(viewport);
+        QVERIFY(capture);
+        QTRY_VERIFY(!capture->image().isNull());
+        const auto frame = capture->image();
+        QCOMPARE(frame.size(), viewport);
+        const auto scale = qMax(qreal(viewport.width()) / source.width(),
+                                qreal(viewport.height()) / source.height());
+        const int span = panoramic ? viewport.width() : viewport.height();
+        const int normal = panoramic ? viewport.height() / 2 : viewport.width() / 2;
+        const qreal expected =
+            span / 2.0 + (edge - (panoramic ? source.width() : source.height()) / 2.0) * scale;
+        const auto sample = [&](int p) {
+            return (panoramic ? frame.pixelColor(p, normal) : frame.pixelColor(normal, p)).green();
+        };
+        qreal crossing = -1;
+        for (int p = 0; p + 1 < span; ++p) {
+            const int a = sample(p), b = sample(p + 1);
+            if (a <= 127 && b >= 128) {
+                crossing = p + 0.5 + (127.5 - a) / (b - a);
+                break;
+            }
+        }
+        QVERIFY2(qAbs(crossing - expected) <= 0.5,
+                 qPrintable(QString("Cover edge at %1x%2: observed %3, expected %4")
+                                .arg(viewport.width())
+                                .arg(viewport.height())
+                                .arg(crossing)
+                                .arg(expected)));
+        // An uncropped fit into the viewport can pass the crossing check
+        // but severely blur the panorama's narrow visible region.
+        if (panoramic) {
+            QCOMPARE(sample(qFloor(expected) - 3), 0);
+            QCOMPARE(sample(qCeil(expected) + 3), 255);
+        }
+    }
 }
 
 void ItemTest::tile_data() {

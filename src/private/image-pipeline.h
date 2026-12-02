@@ -53,7 +53,7 @@ public:
     void captured(const Interest &interest,
                   std::variant<CapturedSource, ProviderSnapshot, Failure> input);
     void setVisible(const Interest &interest, bool visible);
-    Asset providerAsset(QImage pixels, QSize original, DecodeSpec spec);
+    Asset providerAsset(QImage pixels, SourceInfo source, DecodeSpec spec);
     quint64 submissions() const { return m_submissions; }
 
 private:

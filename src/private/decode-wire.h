@@ -29,7 +29,8 @@ struct SourceInfo {
     QString format;
     QSize size;
     int frames = 1;
-    int loop = 1; // zero = infinite
+    int loop = 1;          // zero = infinite
+    QSizeF coverage{1, 1}; // Fraction of the oriented source sampled, centered on it.
     bool valid() const;
 };
 

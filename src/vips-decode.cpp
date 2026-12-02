@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 #include "vips-decode.h"
+#include "private/cover-geometry.h"
 #include <QColorSpace>
 #include <QFile>
 #include <QImageIOHandler>
@@ -173,14 +174,11 @@ DecodeReport decodeWithQt(const Loader &loader, int input, int output, const Dec
         return fail(DecodeCode::Decode, "Source has no animation timing");
     auto target = spec.bounds;
     if (spec.scale == DecodeSpec::Cover) {
-        target = target.scaled(size.boundedTo(target), Qt::KeepAspectRatio).expandedTo({1, 1});
-        const auto scaled = pixels.size().scaled(target, Qt::KeepAspectRatioByExpanding);
-        // Crop first so a tiny output never allocates an oversized intermediary.
-        if (scaled != target) {
-            const auto crop = target.scaled(size, Qt::KeepAspectRatio).expandedTo({1, 1});
-            pixels = pixels.copy((size.width() - crop.width()) / 2,
-                                 (size.height() - crop.height()) / 2, crop.width(), crop.height());
-        }
+        const auto region = coverRegion(size, size, target);
+        report.source.coverage = coverCoverage(region.size(), size);
+        if (region.size() != size)
+            pixels = pixels.copy(region);
+        target = target.boundedTo(region.size());
     } else if (spec.scale == DecodeSpec::Stretch) {
         target = target.boundedTo(size);
     } else {
@@ -299,30 +297,75 @@ DecodeReport decodeImage(int input, int output, const DecodeSpec &spec, qint64 l
     if (spec.mode == DecodeSpec::Inspect)
         return report;
     auto target = spec.bounds;
+    QRect region;
     if (spec.scale == DecodeSpec::Cover) {
-        target = target.scaled(size.boundedTo(target), Qt::KeepAspectRatio).expandedTo({1, 1});
+        region = coverRegion(size, size, target);
+        report.source.coverage = coverCoverage(region.size(), size);
+        target = target.boundedTo(region.size());
     } else if (spec.scale == DecodeSpec::Stretch) {
         target = target.boundedTo(size);
     }
     const auto thumbnail = [&](int page) -> Image {
         // Always request one composited page; never construct a full-height stack.
         const auto options = page ? "page=" + QByteArray::number(page) + ",n=1" : QByteArray{};
-        const auto crop =
-            spec.scale == DecodeSpec::Cover ? VIPS_INTERESTING_CENTRE : VIPS_INTERESTING_NONE;
         const auto scale = spec.scale == DecodeSpec::Stretch ? VIPS_SIZE_FORCE : VIPS_SIZE_DOWN;
-        if (descriptorPath
-                ? vips_thumbnail_image(image.get(), &raw, target.width(), "height", target.height(),
-                                       "crop", crop, "size", scale, nullptr)
-                : vips_source_rewind(source.get()) ||
-                      vips_thumbnail_source(source.get(), &raw, target.width(), "height",
-                                            target.height(), "crop", crop, "size", scale, "fail_on",
-                                            VIPS_FAIL_ON_ERROR, "option-string",
-                                            options.constData(), nullptr))
+        Image frame;
+        if (spec.scale == DecodeSpec::Cover) {
+            VipsImage *input = image.get();
+            Image selected;
+            if (page) {
+                if (descriptorPath || vips_source_rewind(source.get()) ||
+                    vips_call(loader->operation, source.get(), &raw, "access",
+                              VIPS_ACCESS_SEQUENTIAL, "fail_on", VIPS_FAIL_ON_ERROR, "page", page,
+                              "n", 1, nullptr))
+                    return {};
+                selected.reset(raw);
+                input = selected.get();
+            }
+            if (vips_autorot(input, &raw, nullptr))
+                return {};
+            frame.reset(raw);
+            if (region.size() != size) {
+                if (vips_extract_area(frame.get(), &raw, region.x(), region.y(), region.width(),
+                                      region.height(), nullptr))
+                    return {};
+                frame.reset(raw);
+            }
+        } else if (descriptorPath
+                       ? vips_thumbnail_image(image.get(), &raw, target.width(), "height",
+                                              target.height(), "size", scale, nullptr)
+                       : vips_source_rewind(source.get()) ||
+                             vips_thumbnail_source(source.get(), &raw, target.width(), "height",
+                                                   target.height(), "size", scale, "fail_on",
+                                                   VIPS_FAIL_ON_ERROR, "option-string",
+                                                   options.constData(), nullptr)) {
             return {};
-        Image frame(raw);
+        } else {
+            frame.reset(raw);
+        }
         if (vips_colourspace(frame.get(), &raw, VIPS_INTERPRETATION_sRGB, nullptr))
             return {};
         frame.reset(raw);
+        if (spec.scale == DecodeSpec::Cover && region.size() != target) {
+            const bool alpha = vips_image_hasalpha(frame.get());
+            if (alpha) {
+                if (vips_premultiply(frame.get(), &raw, nullptr))
+                    return {};
+                frame.reset(raw);
+            }
+            if (vips_resize(frame.get(), &raw, double(target.width()) / region.width(), "vscale",
+                            double(target.height()) / region.height(), nullptr))
+                return {};
+            frame.reset(raw);
+            if (alpha) {
+                if (vips_unpremultiply(frame.get(), &raw, nullptr))
+                    return {};
+                frame.reset(raw);
+                if (vips_cast(frame.get(), &raw, VIPS_FORMAT_UCHAR, nullptr))
+                    return {};
+                frame.reset(raw);
+            }
+        }
         if (!vips_image_hasalpha(raw)) {
             if (vips_addalpha(frame.get(), &raw, nullptr))
                 return {};

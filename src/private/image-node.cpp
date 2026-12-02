@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 #include "image-node.h"
+#include "cover-geometry.h"
 
 #include <QDataStream>
 #include <QPainter>
@@ -23,14 +24,19 @@ struct Layout {
     QRectF target, source;
 };
 
-Layout layoutImage(QSizeF size, QSizeF pixels, ImvImage::FillMode fill) {
+Layout layoutImage(QSizeF size, QSizeF pixels, ImvImage::FillMode fill, const SourceInfo &info) {
     const QRectF box(QPointF{}, size);
     Layout result{box, QRectF(QPointF{}, pixels)};
     if (fill == ImvImage::Contain) {
         result.target.setSize(pixels.scaled(size, Qt::KeepAspectRatio));
         result.target.moveCenter(box.center());
     } else if (fill == ImvImage::Cover) {
-        result.source.setSize(size.scaled(pixels, Qt::KeepAspectRatio));
+        const auto available = coveredExtent(info.size, info.coverage);
+        // A retained texture can temporarily have less coverage while a
+        // larger region decodes. Never sample beyond its valid texels.
+        const auto extent = coverExtent(info.size, size).boundedTo(available);
+        result.source.setSize({extent.width() * pixels.width() / available.width(),
+                               extent.height() * pixels.height() / available.height()});
         result.source.moveCenter(QRectF(QPointF{}, pixels).center());
     }
     return result;
@@ -84,7 +90,7 @@ struct Presentation {
             if (fill == ImvImage::Tile) {
                 painter.fillRect(box, tileBrush(pixels, asset->info.size));
             } else {
-                const auto placement = layoutImage(size, pixels.size(), fill);
+                const auto placement = layoutImage(size, pixels.size(), fill, asset->info);
                 painter.drawImage(placement.target, pixels, placement.source);
             }
         } else {
@@ -334,9 +340,10 @@ public:
         } else {
             auto *image = static_cast<QSGSimpleTextureNode *>(m_image);
             const auto pixels = QSizeF(lease->size);
-            const auto placement = presentation.needsRaster()
-                                       ? Layout{box, QRectF(QPointF{}, pixels)}
-                                       : layoutImage(presentation.size, pixels, presentation.fill);
+            const auto placement =
+                presentation.needsRaster()
+                    ? Layout{box, QRectF(QPointF{}, pixels)}
+                    : layoutImage(presentation.size, pixels, presentation.fill, asset->info);
             if (lease != m_lease || !image->texture())
                 image->setTexture(lease->texture.get());
             image->setRect(placement.target);

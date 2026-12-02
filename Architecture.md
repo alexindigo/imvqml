@@ -128,6 +128,12 @@ release; active leases can temporarily
 exceed the 128 MiB target. Scene-graph invalidation drops the cache on the
 render thread.
 
+Unmasked tiling presents the cached tile on one drawing node per item, not a
+node or raster allocation per repetition. The RHI renderer uses one textured
+quad with a repeat sampler; the software renderer uses a shared texture brush
+with the scene graph's painter. Tiling requests source-size pixels within the
+same decoder limits. Masked tiling uses the existing bounded mask raster.
+
 ## Animation
 
 The pipeline classifies timed sources before pixel submission: still decode

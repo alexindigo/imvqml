@@ -50,7 +50,7 @@ thread.
 
 | Property | Behavior |
 |---|---|
-| `fillMode` | `ImvImage.Contain` (default), `Cover` (center crop), or `Stretch` |
+| `fillMode` | `ImvImage.Contain` (default), `Cover` (center crop), `Stretch`, or `Tile` |
 | `mask`, `radius` | `NoMask` (default), `Circle` (inscribed), or `Rounded` with a radius in logical pixels |
 | `tint` | Replaces the displayed RGB with this color and preserves the source alpha. `"transparent"` (default) disables tint. |
 | `smooth` | Inherited Qt Quick texture filtering, true by default |
@@ -74,6 +74,14 @@ The request size is the item size times the window DPR, rounded up. Per-edge
 resize jitter below the greater of 4 physical pixels and one eighth of the
 previous requested edge reuses the prior decode. Old pixels can stay visible
 during a resize but are dropped on source or fill-mode changes.
+
+`Tile` repeats horizontally and vertically from the item's top left, including
+partial tiles at the far edges. As with Qt Quick `Image.Tile` for an unscaled
+source, the oriented source dimensions give the period in logical pixels.
+Decoding is independent of the item size and still respects the 8192-pixel
+output edge limit; downsampling at that limit does not change the period.
+Both renderers share the tile backing across matching items in a window, and
+resizing an unmasked tile item does not decode or upload again.
 
 `animate` and `playing` default to true. Set `animate: false` for a first-frame
 view; set `playing: false` to pause at the current frame. Hiding the item or

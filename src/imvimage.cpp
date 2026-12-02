@@ -25,10 +25,14 @@ bool displayVisible(const QQuickItem &item) {
            item.window()->visibility() != QWindow::Minimized;
 }
 
-QSize displayBounds(const QQuickItem &item, qreal dpr) {
+QSize displayBounds(const ImvImage &item, qreal dpr) {
     if (!item.window() || !std::isfinite(item.width()) || !std::isfinite(item.height()) ||
         item.width() <= 0 || item.height() <= 0)
         return {};
+    // Tile geometry uses the oriented source size, not the viewport. Request
+    // the native pixels subject to the existing decoder output limit.
+    if (item.fillMode() == ImvImage::Tile)
+        return {MaxEdge, MaxEdge};
     const auto edge = [dpr](qreal dimension) {
         return int(qMin(qreal(MaxEdge + 1), std::ceil(dimension * dpr)));
     };
@@ -182,7 +186,7 @@ void ImvImage::setBytes(const QByteArray &bytes) {
 
 ImvImage::FillMode ImvImage::fillMode() const { return d->fill; }
 void ImvImage::setFillMode(FillMode mode) {
-    if (mode < Contain || mode > Stretch || d->fill == mode)
+    if (mode < Contain || mode > Tile || d->fill == mode)
         return;
     d->fill = mode;
     const QPointer guard(this);

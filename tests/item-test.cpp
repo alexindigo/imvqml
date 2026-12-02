@@ -27,6 +27,8 @@ private slots:
     void explicitQueueFull();
     void transientAsyncProviderJob();
     void masks();
+    void tile_data();
+    void tile();
     void alphaTint();
     void tintGeometry();
     void firstFramePreview();
@@ -507,6 +509,116 @@ void ItemTest::masks() {
     QCOMPARE(circle + '|' + rounded, clipped + '|' + clipped);
     item.setRadius(0);
     QTRY_COMPARE(sample(), square);
+}
+
+void ItemTest::tile_data() {
+    QTest::addColumn<QSize>("nativeSize");
+    QTest::newRow("tiny") << QSize(2, 2);
+    QTest::newRow("large") << QSize(301, 241);
+}
+
+void ItemTest::tile() {
+    QFETCH(QSize, nativeSize);
+    using Imv::ImvImage;
+    QQuickWindow window;
+    window.resize(600, 350);
+    window.setColor(Qt::black);
+    QQuickItem layer(window.contentItem());
+    ImvImage first(&layer), second(window.contentItem());
+    first.setSize({125, 87});
+    second.setPosition({267, 0});
+    second.setSize({331, 341});
+    // Resolve the public enum by name so the unchanged implementation can
+    // run the same pixel comparison instead of just failing to compile.
+    const int tile = QMetaEnum::fromType<ImvImage::FillMode>().keyToValue("Tile");
+    QImage source(nativeSize, QImage::Format_RGBA8888);
+    for (int y = 0; y < source.height(); ++y) {
+        for (int x = 0; x < source.width(); ++x) {
+            const QColor quadrants[] = {Qt::red, Qt::green, QColor(0, 0, 255, 128),
+                                        Qt::transparent};
+            source.setPixelColor(
+                x, y, quadrants[(x >= source.width() / 2) + 2 * (y >= source.height() / 2)]);
+        }
+    }
+    QBuffer encoded;
+    QVERIFY(encoded.open(QIODevice::WriteOnly));
+    QVERIFY(source.save(&encoded, "PNG"));
+    const auto decoded = Imv::imagePipeline().submissions();
+    const auto uploaded = Imv::textureUploads();
+    for (auto *item : {&first, &second}) {
+        item->setAnimate(false);
+        item->setSmooth(false);
+        item->setFillMode(tile < 0 ? ImvImage::Stretch : ImvImage::FillMode(tile));
+        item->setBytes(encoded.data());
+    }
+    window.show();
+    QTRY_VERIFY(window.isExposed());
+    QTRY_COMPARE(first.status(), ImvImage::Ready);
+    QTRY_COMPARE(second.status(), ImvImage::Ready);
+    const auto api = window.rendererInterface()->graphicsApi();
+    qInfo() << "graphics API" << api;
+    if (qEnvironmentVariable("QT_QUICK_BACKEND") == "software")
+        QCOMPARE(api, QSGRendererInterface::Software);
+    else
+        QVERIFY(QSGRendererInterface::isApiRhiBased(api));
+    const auto comparePixels = [&](const ImvImage &item) {
+        const auto frame = window.grabWindow();
+        if (frame.isNull())
+            return QString("no frame");
+        const auto dpr = qreal(frame.width()) / window.width();
+        const int left = qRound(item.x() * dpr);
+        const QSize size(qRound(item.width() * dpr), qRound(item.height() * dpr));
+        if (!frame.rect().contains(QRect(QPoint(left, 0), size)))
+            return QString("item extent is outside the captured window");
+        for (int y = 0; y < size.height(); ++y) {
+            for (int x = 0; x < size.width(); ++x) {
+                const auto src = source.pixelColor(int((x + 0.5) / dpr) % source.width(),
+                                                   int((y + 0.5) / dpr) % source.height());
+                const QColor expected(src.red() * src.alpha() / 255,
+                                      src.green() * src.alpha() / 255,
+                                      src.blue() * src.alpha() / 255);
+                const auto actual = frame.pixelColor(left + x, y);
+                if (actual != expected)
+                    return QString("(%1,%2) expected %3, got %4")
+                        .arg(x)
+                        .arg(y)
+                        .arg(expected.name(), actual.name());
+            }
+        }
+        return QString();
+    };
+    QTRY_COMPARE(comparePixels(first), QString());
+    QCOMPARE(comparePixels(second), QString());
+    QVERIFY(tile >= 0);
+    QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
+    first.setSize({263, 331});
+    QTRY_COMPARE(comparePixels(first), QString());
+    QCOMPARE(comparePixels(second), QString());
+    QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
+
+    layer.setSize({1, 1});
+    layer.setClip(true);
+    layer.setOpacity(0.5);
+    const auto composited = [&](int logicalX) {
+        const auto frame = window.grabWindow();
+        const auto dpr = qreal(frame.width()) / window.width();
+        return frame.isNull() ? QColor() : frame.pixelColor(qRound(logicalX * dpr), 0);
+    };
+    QTRY_VERIFY(qAbs(composited(0).red() - 128) <= 1);
+    QTRY_COMPARE(composited(2), QColor(Qt::black));
+    QCOMPARE(comparePixels(second), QString());
+
+    layer.setOpacity(1);
+    layer.setClip(false);
+    first.setMask(ImvImage::Rounded);
+    first.setRadius(25);
+    QTRY_COMPARE(composited(0), QColor(Qt::black));
+    first.setMask(ImvImage::NoMask);
+    QTRY_COMPARE(comparePixels(first), QString());
+    QCOMPARE(Imv::textureUploads(), uploaded + 2);
+    QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
 }
 
 void ItemTest::alphaTint() {

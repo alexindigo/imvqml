@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.7] - 2026-12-02
+
+### Fix
+
+`ImvImage.Cover` now keeps the crop centered without rounding it to whole
+pixels. This keeps the image centered when the viewport has fractional sizes
+or changes size.
+
+- Keep Cover crops centered exactly (`1b8d0bb`).
+
+### Feature
+
+Use `ImvImage.Tile` to repeat a pattern from the top-left corner at its
+original size. This works with both GPU and software rendering without
+creating an item for each tile.
+
+- Add a tile fill mode to ImvImage (`86e3da0`).
+
 ## [0.1.6] - 2026-11-26
 
 ### Fix

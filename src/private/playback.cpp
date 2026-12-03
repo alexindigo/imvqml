@@ -142,6 +142,7 @@ void Playback::fill() {
         *m_helper, duplicateSource(*m_base->stream), spec, [this, index, cycle](Decoded value) {
             m_inFlight = 0;
             if (!value.error && (value.source.size != m_base->info.size ||
+                                 value.source.coverage != m_base->info.coverage ||
                                  value.source.frames != m_base->info.frames ||
                                  value.source.loop != m_base->info.loop ||
                                  value.pixels.size() != m_base->pixels.size()))

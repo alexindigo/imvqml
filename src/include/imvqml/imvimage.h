@@ -29,7 +29,7 @@ class ImvImage : public QQuickItem {
     Q_PROPERTY(QVariantMap sourceInfo READ sourceInfo NOTIFY sourceInfoChanged FINAL)
 
 public:
-    enum FillMode { Contain, Cover, Stretch };
+    enum FillMode { Contain, Cover, Stretch, Tile };
     Q_ENUM(FillMode)
     enum Mask { NoMask, Circle, Rounded };
     Q_ENUM(Mask)

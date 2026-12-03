@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 #include "imvimage.h"
 
+#include "private/cover-geometry.h"
 #include "private/image-node.h"
 #include "private/image-pipeline.h"
 #include "private/image-provider.h"
@@ -25,10 +26,14 @@ bool displayVisible(const QQuickItem &item) {
            item.window()->visibility() != QWindow::Minimized;
 }
 
-QSize displayBounds(const QQuickItem &item, qreal dpr) {
+QSize displayBounds(const ImvImage &item, qreal dpr) {
     if (!item.window() || !std::isfinite(item.width()) || !std::isfinite(item.height()) ||
         item.width() <= 0 || item.height() <= 0)
         return {};
+    // Tile geometry uses the oriented source size, not the viewport. Request
+    // the native pixels subject to the existing decoder output limit.
+    if (item.fillMode() == ImvImage::Tile)
+        return {MaxEdge, MaxEdge};
     const auto edge = [dpr](qreal dimension) {
         return int(qMin(qreal(MaxEdge + 1), std::ceil(dimension * dpr)));
     };
@@ -69,8 +74,18 @@ struct ImvImage::State {
     ImagePipeline::Interest interest;
 
     bool matches(QSize bounds, qreal pixelRatio) const {
-        return bounds == requested || (pixelRatio == dpr && rgbaBytes(bounds) &&
-                                       rgbaBytes(requested) && nearSize(requested, bounds));
+        if (bounds == requested)
+            return true;
+        if (pixelRatio != dpr || !rgbaBytes(bounds) || !rgbaBytes(requested) ||
+            !nearSize(requested, bounds))
+            return false;
+        if (fill != Cover)
+            return true;
+        if (!asset || assetGeneration != generation)
+            return false;
+        const auto wanted = coverRequestExtent(asset->info.size, bounds);
+        const auto available = coveredExtent(asset->info.size, asset->info.coverage);
+        return wanted.width() <= available.width() && wanted.height() <= available.height();
     }
 
     void revoke() {
@@ -182,7 +197,7 @@ void ImvImage::setBytes(const QByteArray &bytes) {
 
 ImvImage::FillMode ImvImage::fillMode() const { return d->fill; }
 void ImvImage::setFillMode(FillMode mode) {
-    if (mode < Contain || mode > Stretch || d->fill == mode)
+    if (mode < Contain || mode > Tile || d->fill == mode)
         return;
     d->fill = mode;
     const QPointer guard(this);
@@ -390,9 +405,9 @@ void ImvImage::updatePolish() {
         if (decoded.error)
             done({}, std::move(decoded.error));
         else
-            done(
-                imagePipeline().providerAsset(std::move(decoded.pixels), decoded.source.size, spec),
-                {});
+            done(imagePipeline().providerAsset(std::move(decoded.pixels), std::move(decoded.source),
+                                               spec),
+                 {});
     } else {
         auto source = d->hasBytes ? SourceInput(d->bytes) : SourceInput(*d->captured);
         d->interest = imagePipeline().request(std::move(source), spec, done, displayVisible(*this));

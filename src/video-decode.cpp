@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // Native transaction adapted from mpvqml v0.3.0, mpvframecapture.cpp.
 #include "video-decode.h"
+#include "private/cover-geometry.h"
 #include "private/video-signature.h"
 
 #include <unistd.h>
@@ -421,9 +422,12 @@ std::optional<DecodeReport> decodeVideo(int input, int output, const DecodeSpec 
                                                        : std::nullopt,
                                 renderResult.systemError);
     if (spec.scale == DecodeSpec::Cover) {
-        const auto crop = spec.bounds.scaled(image.size(), Qt::KeepAspectRatio).expandedTo({1, 1});
-        image = image.copy((image.width() - crop.width()) / 2, (image.height() - crop.height()) / 2,
-                           crop.width(), crop.height());
+        const auto region = coverRegion(image.size(), oriented, spec.bounds);
+        report.source.coverage = coverCoverage(region.size(), image.size());
+        if (region.size() != image.size())
+            image = image.copy(region);
+        if (const auto bounded = region.size().boundedTo(spec.bounds); bounded != image.size())
+            image = image.scaled(bounded, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
     } else if (spec.scale == DecodeSpec::Stretch) {
         image = image.scaled(spec.bounds.boundedTo(oriented), Qt::IgnoreAspectRatio,
                              Qt::SmoothTransformation);

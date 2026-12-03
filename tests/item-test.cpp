@@ -9,6 +9,7 @@
 #include <QQmlEngine>
 #include <QQuickImageProvider>
 #include <QQuickItem>
+#include <QQuickItemGrabResult>
 #include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -27,6 +28,10 @@ private slots:
     void explicitQueueFull();
     void transientAsyncProviderJob();
     void masks();
+    void coverGeometry_data();
+    void coverGeometry();
+    void tile_data();
+    void tile();
     void alphaTint();
     void tintGeometry();
     void firstFramePreview();
@@ -507,6 +512,196 @@ void ItemTest::masks() {
     QCOMPARE(circle + '|' + rounded, clipped + '|' + clipped);
     item.setRadius(0);
     QTRY_COMPARE(sample(), square);
+}
+
+void ItemTest::coverGeometry_data() {
+    QTest::addColumn<bool>("panoramic");
+    QTest::newRow("fractional-texel") << false;
+    QTest::newRow("downscaled-panorama") << true;
+}
+
+void ItemTest::coverGeometry() {
+    QFETCH(bool, panoramic);
+    using Imv::ImvImage;
+    QQuickWindow window;
+    window.resize(480, 320);
+    window.setColor(Qt::red);
+    ImvImage item(window.contentItem());
+    item.setFillMode(ImvImage::Cover);
+
+    QImage source(panoramic ? QSize(2401, 253) : QSize(60, 45), QImage::Format_RGB32);
+    source.fill(Qt::white);
+    const int edge = panoramic ? 1311 : 20;
+    for (int y = 0; y < source.height(); ++y)
+        for (int x = 0; x < source.width(); ++x)
+            if ((panoramic ? x : y) < edge)
+                source.setPixelColor(x, y, Qt::black);
+    QBuffer encoded;
+    QVERIFY(encoded.open(QIODevice::WriteOnly));
+    QVERIFY(source.save(&encoded, "PNG"));
+    const QSize initial = panoramic ? QSize(480, 240) : QSize(480, 320);
+    item.setSize(initial);
+    item.setBytes(encoded.data());
+    window.show();
+    QTRY_VERIFY(window.isExposed());
+    // The small image scales 8x; a 2.5-texel crop puts the unresized
+    // boundary at y=140. The panorama needs downsampling but must retain
+    // detail in the narrow central strip, including after an aspect resize.
+    const auto resized = initial + QSize(panoramic ? 30 : 68, -12);
+    for (const auto viewport : {initial, initial + QSize(2, 0), resized}) {
+        QSignalSpy status(&item, &ImvImage::statusChanged);
+        item.setSize(viewport);
+        if (viewport == resized) {
+            // Loading starts in a later polish pass. Ready may still refer
+            // to the previous texture immediately after the resize.
+            QTRY_VERIFY(!status.isEmpty());
+        }
+        QTRY_COMPARE(item.status(), ImvImage::Ready);
+        const auto capture = item.grabToImage(viewport);
+        QVERIFY(capture);
+        QTRY_VERIFY(!capture->image().isNull());
+        const auto frame = capture->image();
+        QCOMPARE(frame.size(), viewport);
+        const auto scale = qMax(qreal(viewport.width()) / source.width(),
+                                qreal(viewport.height()) / source.height());
+        const int span = panoramic ? viewport.width() : viewport.height();
+        const int normal = panoramic ? viewport.height() / 2 : viewport.width() / 2;
+        const qreal expected =
+            span / 2.0 + (edge - (panoramic ? source.width() : source.height()) / 2.0) * scale;
+        const auto sample = [&](int p) {
+            return (panoramic ? frame.pixelColor(p, normal) : frame.pixelColor(normal, p)).green();
+        };
+        qreal crossing = -1;
+        for (int p = 0; p + 1 < span; ++p) {
+            const int a = sample(p), b = sample(p + 1);
+            if (a <= 127 && b >= 128) {
+                crossing = p + 0.5 + (127.5 - a) / (b - a);
+                break;
+            }
+        }
+        QVERIFY2(qAbs(crossing - expected) <= 0.5,
+                 qPrintable(QString("Cover edge at %1x%2: observed %3, expected %4")
+                                .arg(viewport.width())
+                                .arg(viewport.height())
+                                .arg(crossing)
+                                .arg(expected)));
+        // An uncropped fit into the viewport can pass the crossing check
+        // but severely blur the panorama's narrow visible region.
+        if (panoramic) {
+            QCOMPARE(sample(qFloor(expected) - 3), 0);
+            QCOMPARE(sample(qCeil(expected) + 3), 255);
+        }
+    }
+}
+
+void ItemTest::tile_data() {
+    QTest::addColumn<QSize>("nativeSize");
+    QTest::newRow("tiny") << QSize(2, 2);
+    QTest::newRow("large") << QSize(301, 241);
+}
+
+void ItemTest::tile() {
+    QFETCH(QSize, nativeSize);
+    using Imv::ImvImage;
+    QQuickWindow window;
+    window.resize(600, 350);
+    window.setColor(Qt::black);
+    QQuickItem layer(window.contentItem());
+    ImvImage first(&layer), second(window.contentItem());
+    first.setSize({125, 87});
+    second.setPosition({267, 0});
+    second.setSize({331, 341});
+    // Resolve the public enum by name so the unchanged implementation can
+    // run the same pixel comparison instead of just failing to compile.
+    const int tile = QMetaEnum::fromType<ImvImage::FillMode>().keyToValue("Tile");
+    QImage source(nativeSize, QImage::Format_RGBA8888);
+    for (int y = 0; y < source.height(); ++y) {
+        for (int x = 0; x < source.width(); ++x) {
+            const QColor quadrants[] = {Qt::red, Qt::green, QColor(0, 0, 255, 128),
+                                        Qt::transparent};
+            source.setPixelColor(
+                x, y, quadrants[(x >= source.width() / 2) + 2 * (y >= source.height() / 2)]);
+        }
+    }
+    QBuffer encoded;
+    QVERIFY(encoded.open(QIODevice::WriteOnly));
+    QVERIFY(source.save(&encoded, "PNG"));
+    const auto decoded = Imv::imagePipeline().submissions();
+    const auto uploaded = Imv::textureUploads();
+    for (auto *item : {&first, &second}) {
+        item->setAnimate(false);
+        item->setSmooth(false);
+        item->setFillMode(tile < 0 ? ImvImage::Stretch : ImvImage::FillMode(tile));
+        item->setBytes(encoded.data());
+    }
+    window.show();
+    QTRY_VERIFY(window.isExposed());
+    QTRY_COMPARE(first.status(), ImvImage::Ready);
+    QTRY_COMPARE(second.status(), ImvImage::Ready);
+    const auto api = window.rendererInterface()->graphicsApi();
+    qInfo() << "graphics API" << api;
+    if (qEnvironmentVariable("QT_QUICK_BACKEND") == "software")
+        QCOMPARE(api, QSGRendererInterface::Software);
+    else
+        QVERIFY(QSGRendererInterface::isApiRhiBased(api));
+    const auto comparePixels = [&](const ImvImage &item) {
+        const auto frame = window.grabWindow();
+        if (frame.isNull())
+            return QString("no frame");
+        const auto dpr = qreal(frame.width()) / window.width();
+        const int left = qRound(item.x() * dpr);
+        const QSize size(qRound(item.width() * dpr), qRound(item.height() * dpr));
+        if (!frame.rect().contains(QRect(QPoint(left, 0), size)))
+            return QString("item extent is outside the captured window");
+        for (int y = 0; y < size.height(); ++y) {
+            for (int x = 0; x < size.width(); ++x) {
+                const auto src = source.pixelColor(int((x + 0.5) / dpr) % source.width(),
+                                                   int((y + 0.5) / dpr) % source.height());
+                const QColor expected(src.red() * src.alpha() / 255,
+                                      src.green() * src.alpha() / 255,
+                                      src.blue() * src.alpha() / 255);
+                const auto actual = frame.pixelColor(left + x, y);
+                if (actual != expected)
+                    return QString("(%1,%2) expected %3, got %4")
+                        .arg(x)
+                        .arg(y)
+                        .arg(expected.name(), actual.name());
+            }
+        }
+        return QString();
+    };
+    QTRY_COMPARE(comparePixels(first), QString());
+    QCOMPARE(comparePixels(second), QString());
+    QVERIFY(tile >= 0);
+    QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
+    first.setSize({263, 331});
+    QTRY_COMPARE(comparePixels(first), QString());
+    QCOMPARE(comparePixels(second), QString());
+    QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
+
+    layer.setSize({1, 1});
+    layer.setClip(true);
+    layer.setOpacity(0.5);
+    const auto composited = [&](int logicalX) {
+        const auto frame = window.grabWindow();
+        const auto dpr = qreal(frame.width()) / window.width();
+        return frame.isNull() ? QColor() : frame.pixelColor(qRound(logicalX * dpr), 0);
+    };
+    QTRY_VERIFY(qAbs(composited(0).red() - 128) <= 1);
+    QTRY_COMPARE(composited(2), QColor(Qt::black));
+    QCOMPARE(comparePixels(second), QString());
+
+    layer.setOpacity(1);
+    layer.setClip(false);
+    first.setMask(ImvImage::Rounded);
+    first.setRadius(25);
+    QTRY_COMPARE(composited(0), QColor(Qt::black));
+    first.setMask(ImvImage::NoMask);
+    QTRY_COMPARE(comparePixels(first), QString());
+    QCOMPARE(Imv::textureUploads(), uploaded + 2);
+    QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
 }
 
 void ItemTest::alphaTint() {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 #include "image-provider.h"
+#include "cover-geometry.h"
 
 #include <QCoreApplication>
 #include <QQmlEngine>
@@ -42,19 +43,17 @@ ProviderSnapshot snapshotTexture(std::unique_ptr<QQuickTextureFactory> factory, 
 Decoded rasterizeProvider(const ProviderSnapshot &snapshot, DecodeSpec spec) {
     if (snapshot.error)
         return {{}, {}, snapshot.error};
-    const SourceInfo source{"provider", snapshot.original, 1, 1};
+    SourceInfo source{"provider", snapshot.original, 1, 1};
     if (spec.mode == DecodeSpec::Inspect)
         return {source, {}, {}};
     QImage image = snapshot.pixels;
     auto target = spec.bounds;
     if (spec.scale == DecodeSpec::Cover) {
-        target =
-            target.scaled(image.size().boundedTo(target), Qt::KeepAspectRatio).expandedTo({1, 1});
-        const auto crop = target.scaled(image.size(), Qt::KeepAspectRatio).expandedTo({1, 1});
-        const QRect rect(
-            QPoint((image.width() - crop.width()) / 2, (image.height() - crop.height()) / 2), crop);
+        const auto rect = coverRegion(image.size(), source.size, target);
+        source.coverage = coverCoverage(rect.size(), image.size());
         if (rect.size() != image.size())
             image = image.copy(rect);
+        target = target.boundedTo(rect.size());
     } else if (spec.scale == DecodeSpec::Stretch) {
         target = target.boundedTo(image.size());
     } else {

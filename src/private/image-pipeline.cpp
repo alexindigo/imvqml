@@ -369,7 +369,7 @@ Asset ImagePipeline::exchangeAsset(ImageAsset asset) {
     return existing;
 }
 
-Asset ImagePipeline::providerAsset(QImage pixels, QSize original, DecodeSpec spec) {
+Asset ImagePipeline::providerAsset(QImage pixels, SourceInfo source, DecodeSpec spec) {
     prune();
     QCryptographicHash hash(QCryptographicHash::Sha256);
     hash.addData(QByteArray::number(pixels.width()) + 'x' + QByteArray::number(pixels.height()));
@@ -377,11 +377,10 @@ Asset ImagePipeline::providerAsset(QImage pixels, QSize original, DecodeSpec spe
         hash.addData(QByteArrayView(reinterpret_cast<const char *>(pixels.constScanLine(y)),
                                     pixels.width() * 4));
     const auto key = "provider/" + hash.result() + encode(spec);
-    // Equal pixels can carry different original dimensions in different providers.
-    return exchangeAsset(
-        {key + QByteArray::number(original.width()) + 'x' + QByteArray::number(original.height()),
-         {"provider", original, 1, 1},
-         std::move(pixels)});
+    // Equal provider pixels can represent different source geometries.
+    DecodeReport report;
+    report.source = source;
+    return exchangeAsset({key + encode(report), std::move(source), std::move(pixels)});
 }
 
 ImagePipeline &imagePipeline() {

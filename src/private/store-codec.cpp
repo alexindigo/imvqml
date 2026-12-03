@@ -80,7 +80,7 @@ QByteArray encodeEntry(const Decoded &value, qint64 budget) {
         if (value.pixels.isNull())
             return {};
     }
-    QByteArray out = "imvqoi-1";
+    QByteArray out = "imvqoi-2";
     const auto metadata = encode(report);
     put(out, metadata.size());
     out.append(metadata);
@@ -106,7 +106,7 @@ QByteArray encodeEntry(const Decoded &value, qint64 budget) {
 }
 
 std::optional<Decoded> decodeEntry(QByteArrayView data, DecodeSpec spec) {
-    if (data.size() < 84 || data.size() > MaxEntryBytes || !data.startsWith("imvqoi-1") ||
+    if (data.size() < 100 || data.size() > MaxEntryBytes || !data.startsWith("imvqoi-2") ||
         QCryptographicHash::hash(data.chopped(32), QCryptographicHash::Sha256) != data.last(32))
         return {};
     data = data.sliced(8, data.size() - 40);

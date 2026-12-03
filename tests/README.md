@@ -34,6 +34,9 @@ session, run `QT_QPA_PLATFORM=wayland ctest --test-dir build --output-on-failure
 -L wayland` on one line. `items` requires a presented Qt Quick window and
 reads back its rendered pixels for fill, masks, resize and source changes.
 Private counters prove decode and texture sharing and reuse.
+The `tile` case checks tiny and larger RGBA sources pixel by pixel, including
+partial tiles, alpha, different viewport sizes, resizing and shared backing,
+in both `items` and `presentation-software`.
 The same two lanes check exact GIF/WebP frame delays, elapsed playback and
 finite loops, and dedicated playback-helper pause/resume with a large GIF.
 

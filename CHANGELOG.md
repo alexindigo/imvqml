@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.8] - 2026-12-04
+
+### Fix
+
+Qt Quick's software renderer now honors `ImvImage.smooth` when switching
+between sharp, nearest-neighbor scaling and smooth, linear scaling. Images
+can still share a texture without changing each other's filtering.
+
+- Fix per-image filtering on the software renderer and test shared textures
+  (`9d3f2cb`, merged in `b52997c`).
+
 ## [0.1.7] - 2026-12-02
 
 ### Fix

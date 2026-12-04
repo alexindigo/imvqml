@@ -37,6 +37,9 @@ Private counters prove decode and texture sharing and reuse.
 The `tile` case checks tiny and larger RGBA sources pixel by pixel, including
 partial tiles, alpha, different viewport sizes, resizing and shared backing,
 in both `items` and `presentation-software`.
+Both lanes also check that switching between nearest and linear filtering,
+including across a resize, changes only the intended item's pixels without
+reuploading the shared texture.
 The same two lanes check exact GIF/WebP frame delays, elapsed playback and
 finite loops, and dedicated playback-helper pause/resume with a large GIF.
 

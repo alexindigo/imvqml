@@ -32,6 +32,7 @@ private slots:
     void coverGeometry();
     void tile_data();
     void tile();
+    void sharedTextureFiltering();
     void alphaTint();
     void tintGeometry();
     void firstFramePreview();
@@ -702,6 +703,91 @@ void ItemTest::tile() {
     QTRY_COMPARE(comparePixels(first), QString());
     QCOMPARE(Imv::textureUploads(), uploaded + 2);
     QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
+}
+
+void ItemTest::sharedTextureFiltering() {
+    using Imv::ImvImage;
+    QQuickWindow window;
+    window.resize(96, 96);
+    window.setColor(Qt::blue);
+    ImvImage first(window.contentItem()), second(window.contentItem());
+    second.setY(48);
+
+    QImage source(2, 1, QImage::Format_RGB32);
+    source.setPixelColor(0, 0, Qt::red);
+    source.setPixelColor(1, 0, Qt::green);
+    QBuffer encoded;
+    QVERIFY(encoded.open(QIODevice::WriteOnly));
+    QVERIFY(source.save(&encoded, "PNG"));
+    const auto decoded = Imv::imagePipeline().submissions();
+    const auto uploaded = Imv::textureUploads();
+    for (auto *item : {&first, &second}) {
+        item->setSize({64, 32});
+        item->setFillMode(ImvImage::Stretch);
+        item->setSmooth(false);
+        item->setBytes(encoded.data());
+    }
+    window.show();
+    QTRY_VERIFY(window.isExposed());
+    QTRY_COMPARE(first.status(), ImvImage::Ready);
+    QTRY_COMPARE(second.status(), ImvImage::Ready);
+    const auto api = window.rendererInterface()->graphicsApi();
+    qInfo() << "graphics API" << api;
+    if (qEnvironmentVariable("QT_QUICK_BACKEND") == "software")
+        QCOMPARE(api, QSGRendererInterface::Software);
+    else
+        QVERIFY(QSGRendererInterface::isApiRhiBased(api));
+
+    const auto comparePixels = [&](bool firstSmooth, bool secondSmooth) {
+        const auto frame = window.grabWindow();
+        if (frame.isNull())
+            return QString("no frame");
+        const auto xScale = qreal(frame.width()) / window.width();
+        const auto yScale = qreal(frame.height()) / window.height();
+        for (const auto *item : {&first, &second}) {
+            const bool smooth = item == &first ? firstSmooth : secondSmooth;
+            const auto width = item->width();
+            // The middle probes straddle the edge between the two texels.
+            // The outside probes stay solid and check the new extent after resize.
+            const qreal probes[] = {2, width * 3 / 8, width * 5 / 8, width - 2};
+            const int green[] = {0, smooth ? 64 : 0, smooth ? 191 : 255, 255};
+            for (int i = 0; i < 4; ++i) {
+                const auto actual = frame.pixelColor(
+                    qRound(probes[i] * xScale), qRound((item->y() + item->height() / 2) * yScale));
+                const QColor expected(255 - green[i], green[i], 0);
+                // Allow for subpixel sample placement and interpolation rounding.
+                const int tolerance = smooth && i > 0 && i < 3 ? 8 : 0;
+                if (qAbs(actual.red() - expected.red()) > tolerance ||
+                    qAbs(actual.green() - expected.green()) > tolerance || actual.blue() != 0) {
+                    return QString("%1 %2 at x=%3: expected %4, got %5")
+                        .arg(item == &first ? "first" : "second", smooth ? "linear" : "nearest")
+                        .arg(probes[i])
+                        .arg(expected.name(), actual.name());
+                }
+            }
+        }
+        return QString();
+    };
+    QTRY_COMPARE(comparePixels(false, false), QString());
+    QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
+
+    first.setSmooth(true);
+    QTRY_COMPARE(comparePixels(true, false), QString());
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
+
+    first.setWidth(70); // Within decode hysteresis; the same texture must be reused.
+    QTRY_COMPARE(comparePixels(true, false), QString());
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
+
+    first.setSmooth(false);
+    QTRY_COMPARE(comparePixels(false, false), QString());
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
+
+    second.setSmooth(true);
+    QTRY_COMPARE(comparePixels(false, true), QString());
+    QCOMPARE(Imv::imagePipeline().submissions(), decoded + 1);
+    QCOMPARE(Imv::textureUploads(), uploaded + 1);
 }
 
 void ItemTest::alphaTint() {

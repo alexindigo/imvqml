@@ -6,8 +6,8 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QQuickWindow>
+#include <QSGImageNode>
 #include <QSGRenderNode>
-#include <QSGSimpleTextureNode>
 #include <QSGTextureMaterial>
 #include <QtMath>
 #include <atomic>
@@ -325,10 +325,12 @@ public:
         const auto repeats = presentation.repeats();
         if (!m_image || m_repeats != repeats) {
             delete m_image;
+            // Qt's software renderer ignores QSGSimpleTextureNode filtering.
+            // The backend's image node applies it per node to the shared texture.
             m_image = repeats ? (presentation.softwareTile
                                      ? static_cast<QSGNode *>(new RepeatPainter(window))
                                      : static_cast<QSGNode *>(new RepeatQuad))
-                              : static_cast<QSGNode *>(new QSGSimpleTextureNode);
+                              : static_cast<QSGNode *>(window->createImageNode());
             m_repeats = repeats;
         }
         const QRectF box(QPointF{}, presentation.size);
@@ -338,7 +340,7 @@ public:
             static_cast<RepeatQuad *>(m_image)->sync(lease->texture.get(), box, asset->info.size,
                                                      presentation.smooth);
         } else {
-            auto *image = static_cast<QSGSimpleTextureNode *>(m_image);
+            auto *image = static_cast<QSGImageNode *>(m_image);
             const auto pixels = QSizeF(lease->size);
             const auto placement =
                 presentation.needsRaster()

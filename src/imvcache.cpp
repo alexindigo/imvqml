@@ -151,7 +151,7 @@ int ImvCache::exportThumbnail(const QUrl &source, int size) {
     } else {
         d->exports.insert(id, interest);
         std::visit([&](auto &&input) { pipeline.captured(interest, std::move(input)); },
-                   captureSource(QUrl::fromLocalFile(path)));
+                   captureOwnedSource(QUrl::fromLocalFile(path)));
     }
     return id;
 }

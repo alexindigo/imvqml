@@ -31,23 +31,14 @@ ImagePipeline::Interest ImagePipeline::request(std::variant<SourceInput, OpenedS
                 {"admission", "invalid-size", "Physical size exceeds the output edge limit"});
         return lease;
     }
-    const auto revision = std::visit(
-        [](const auto &input) -> std::variant<QByteArray, Failure> {
-            if constexpr (std::is_same_v<std::decay_t<decltype(input)>, SourceInput>) {
-                return sourceRevision(input);
-            } else {
-                if (input.error)
-                    return input.error;
-                return input.identity;
-            }
-        },
-        source);
-    if (auto *error = std::get_if<Failure>(&revision)) {
-        deliver(lease, {}, *error);
+    const auto *opened = std::get_if<OpenedSource>(&source);
+    if (opened && opened->error) {
+        deliver(lease, {}, opened->error);
         return lease;
     }
+    const auto revision = opened ? opened->identity : sourceRevision(std::get<SourceInput>(source));
     const auto epoch = imageStore().epoch();
-    const auto key = displayKey(std::get<QByteArray>(revision), spec, epoch);
+    const auto key = displayKey(revision, spec, epoch);
     if (joinEquivalent(lease, key))
         return lease;
 
@@ -77,7 +68,7 @@ ImagePipeline::Interest ImagePipeline::requestExplicit(DecodeSpec spec, Done don
 }
 
 void ImagePipeline::captured(const Interest &interest,
-                             std::variant<CapturedSource, ProviderSnapshot, Failure> input) {
+                             std::variant<OwnedSource, ProviderSnapshot, Failure> input) {
     auto request = interest ? interest->pending.lock() : nullptr;
     if (!request || request->phase != Capturing || !m_queue.contains(request))
         return;
@@ -154,7 +145,7 @@ void ImagePipeline::setVisible(const Interest &interest, bool visible) {
 
 void ImagePipeline::opened(const std::shared_ptr<Pending> &request, OpenedSource source) {
     request->preparing.reset();
-    request->source = SourceInput{};
+    request->source = StagingInput{};
     if (request->deadline.hasExpired()) {
         finish(request, {{}, {}, expired()});
         return;
@@ -318,7 +309,7 @@ void ImagePipeline::pump() {
             auto decoded = next->kind == Explicit::RetainOriginal
                                ? Decoded{{"png", provider->original}, std::move(provider->pixels)}
                                : rasterizeProvider(*provider, next->spec);
-            next->source = SourceInput{};
+            next->source = StagingInput{};
             finish(next, std::move(decoded));
         } else if (auto *input = std::get_if<OpenedSource>(&next->source)) {
             // Consume the variant before opened() clears it or changes phase.
@@ -326,7 +317,7 @@ void ImagePipeline::pump() {
             opened(next, std::move(source));
         } else {
             next->preparing = prepareSource(
-                std::get<SourceInput>(next->source),
+                std::get<StagingInput>(next->source),
                 [self = QPointer(this), weak = std::weak_ptr(next)](OpenedSource source) {
                     if (const auto active = weak.lock();
                         self && active && self->m_queue.contains(active)) {
@@ -336,7 +327,7 @@ void ImagePipeline::pump() {
                 });
             if (next->preparing) {
                 next->phase = Preparing;
-                next->source = SourceInput{};
+                next->source = StagingInput{};
             } else {
                 sourceBusy = true;
             }

@@ -41,12 +41,13 @@ pixels are copied as soon as the response arrives. Resizing or changing fill
 mode uses the snapshot, not a new provider request. No new codec runs in the
 application for providers.
 
-Local files are opened and checked at source assignment, even if the item has
-no window or size yet. A refusal sets `Failed` and the error properties before
-the setter returns, without entering `Loading`. Successful assignments keep
-the opened revision for decoding and resizing. To retry a refused source,
-clear `source` and assign it again. File contents are still read off the GUI
-thread.
+Local paths are checked at source assignment, even if the item has no window
+or size yet. A capture refusal sets `Failed` and the error properties before
+the setter returns, without entering `Loading`. The item keeps the path and
+file identity, not an open file. The decode worker opens the file when work is
+staged. If it changed, the item captures the new identity and retries once
+without changing the URL. To retry a refused source, clear `source` and assign
+it again.
 
 | Property | Behavior |
 |---|---|

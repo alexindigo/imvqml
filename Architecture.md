@@ -100,6 +100,17 @@ deadline includes time waiting for a slot and is separate from the helper's
 execution timer; animation classification opens a fresh admission window for
 pixels. Capacity pressure alone is not a display failure.
 
+Local display sources capture a path and stat identity at assignment. Items,
+waiting requests and joined listeners keep no local source descriptor. Only
+staging opens the file, once per admitted key; the worker compares its device,
+inode, size, mtime and ctime with the captured identity. If it changed, the
+item captures again and asks once with the new revision. The worker closes
+the original after sealing a snapshot; an over-limit video keeps its original
+only through decode. Two source workers bound simultaneous file opens, and up
+to four staging reservations against idle helpers bound staged snapshots before
+decode. Ordinary still assets do not retain the input; streaming animation
+keeps the sealed snapshot for playback.
+
 Explicit image jobs still reserve queue space before capturing a source. Overflow
 returns Busy without capturing input or issuing a ticket; argument and capture
 refusals likewise issue no ticket. A display listener can withdraw while waiting
@@ -110,10 +121,11 @@ outcome separately. A failed update can keep the last valid texture for the
 same source; a successful replacement recovers the item. The pipeline's result index
 is weak: it owns neither idle mappings nor scene-graph resources.
 
-Jobs and display assignments immediately own their encoded data or file
-descriptor, or request a provider snapshot. Capture reports a refusal before
-jobs issue a ticket or a display item enters Loading. Descriptor materialization
-and decoding remain off the GUI thread. Qt image
+Explicit jobs still open the file at call time so unlinking or replacing it
+cannot change the input. Capture reports a refusal before jobs issue a ticket
+or a display item enters Loading. Encoded byte and data URL sources remain
+owned by the caller or pipeline. Descriptor materialization and decoding
+remain off the GUI thread. Qt image
 providers are a separate source boundary: items and image jobs own native-size
 CPU pixels on the GUI thread at assignment or call time, or when an async
 response arrives. Fitting and rendering never re-request transient provider

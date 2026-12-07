@@ -73,6 +73,30 @@ struct ImvImage::State {
     QMetaObject::Connection windowVisibility;
     ImagePipeline::Interest interest;
 
+    void requestDisplay(ImvImage &item, DecodeSpec spec, ImagePipeline::Done done,
+                        bool canRecapture = true) {
+        auto source = hasBytes ? SourceInput(bytes) : SourceInput(*captured);
+        interest = imagePipeline().request(
+            std::move(source), spec,
+            [self = QPointer(&item), token = generation, spec, done = std::move(done),
+             canRecapture](Asset asset, Failure error) {
+                if (!self || self->d->generation != token)
+                    return;
+                if (canRecapture && error.code == SourceChanged) {
+                    auto &state = *self->d;
+                    auto refreshed = captureSource(state.url);
+                    if (auto *updated = std::get_if<CapturedSource>(&refreshed)) {
+                        state.captured = std::move(*updated);
+                        state.requestDisplay(*self, spec, done, false);
+                        return;
+                    }
+                    error = std::get<Failure>(std::move(refreshed));
+                }
+                done(std::move(asset), std::move(error));
+            },
+            displayVisible(item));
+    }
+
     bool matches(QSize bounds, qreal pixelRatio) const {
         if (bounds == requested)
             return true;
@@ -409,8 +433,7 @@ void ImvImage::updatePolish() {
                                                spec),
                  {});
     } else {
-        auto source = d->hasBytes ? SourceInput(d->bytes) : SourceInput(*d->captured);
-        d->interest = imagePipeline().request(std::move(source), spec, done, displayVisible(*this));
+        d->requestDisplay(*this, spec, done);
     }
 }
 

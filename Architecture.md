@@ -78,26 +78,33 @@ the strict byte limit before transferring the local descriptor to the queue.
 
 ## Display
 
-`ImvImage` adapts sources and snapshots physical bounds and fill intent. The
-GUI-affine pipeline keys requests by source revision (file stat including
-ctime, or digest of immutable owned bytes) and the encoded decode spec. A
-single bounded pipeline queue owns display and explicit requests before
-source preparation through helper admission. It selects visible items first,
-then FIFO within a priority, and uses current visibility while requests wait.
-Explicit jobs enter at background priority. Source preparation reserves room
-against idle helpers rather than pre-staging a backlog of sealed snapshots;
-its bounded worker materializes encoded inputs off the GUI thread. Promotion
-does not interrupt a preparation or decode already in flight.
-Source and helper capacity release wake the dispatcher. Queued admission has
-an eight-second monotonic deadline, separate from the helper's execution timer;
-an animation classification reply opens a fresh admission window for pixels.
-Explicit image jobs reserve queue space before capturing a source. Overflow
-returns busy without capturing input. An argument or capture refusal does not
-issue a ticket; only accepted jobs enter the public ticket ledger. Display and
-thumbnail decode overflow report an admission deadline. After source identity is
-known, matching work coalesces and the last listener's withdrawal drops queued
-work or cancels an admitted ticket. Withdrawal is independent of helper
-retirement. A generation
+`ImvImage` adapts sources and snapshots physical bounds and fill intent. Before
+charging a queue slot, the GUI-affine pipeline looks up the captured source
+revision (file stat including ctime, or a digest of immutable encoded input),
+encoded decode spec and cache epoch. A matching live asset is delivered without
+new work; otherwise matching display requests subscribe to one work record.
+Presentation, including tint, is not part of this key.
+
+The bounded pipeline queue owns active display and explicit work from source
+preparation through helper admission. A distinct display request at capacity
+remains Loading with its captured input but stages no snapshot. Capacity release
+wakes the dispatcher. Promotion and dispatch favor the current scheduling
+round, then visible work, then FIFO. A round includes all work submitted when
+it starts, so new visible arrivals cannot starve older hidden work. New work
+may use otherwise idle capacity without extending the round. Visibility is
+current and a shared request is visible if any listener is visible. Source
+preparation reserves room against idle helpers and its worker
+materializes encoded inputs off the GUI thread. Promotion never interrupts
+preparation or decode already in flight. The eight-second monotonic admission
+deadline includes time waiting for a slot and is separate from the helper's
+execution timer; animation classification opens a fresh admission window for
+pixels. Capacity pressure alone is not a display failure.
+
+Explicit image jobs still reserve queue space before capturing a source. Overflow
+returns Busy without capturing input or issuing a ticket; argument and capture
+refusals likewise issue no ticket. A display listener can withdraw while waiting
+or active. The last withdrawal drops the record or cancels its admitted ticket
+independently of helper retirement. A generation
 guards decode delivery and each presentation revision tracks its texture
 outcome separately. A failed update can keep the last valid texture for the
 same source; a successful replacement recovers the item. The pipeline's result index

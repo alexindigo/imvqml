@@ -46,6 +46,8 @@ CaptureResult captureSource(const QUrl &url, SourceLimit limit = SourceLimit::De
 OpenedSource openSource(const QUrl &url);
 OpenedSource openSource(const QByteArray &bytes);
 using SourceInput = std::variant<QByteArray, CapturedSource>;
+// The captured revision is available without preparing a sealed snapshot.
+std::variant<QByteArray, Failure> sourceRevision(const SourceInput &input);
 using SourceReady = std::function<void(OpenedSource)>;
 // Empty means admission was busy; destroying a live handle revokes delivery
 // and releases a source that has not entered the worker yet.

@@ -8,6 +8,10 @@
 namespace Imv {
 namespace {
 Failure expired() { return {"admission", "deadline", "Image admission deadline expired"}; }
+
+QByteArray displayKey(const QByteArray &revision, const DecodeSpec &spec, quint64 epoch) {
+    return revision + '\0' + encode(spec) + QByteArray::number(epoch);
+}
 } // namespace
 
 ImagePipeline::ImagePipeline(Pool &pool, QObject *parent, int waitMs)
@@ -25,20 +29,50 @@ ImagePipeline::Interest ImagePipeline::request(std::variant<SourceInput, OpenedS
     if (!spec.valid()) {
         deliver(lease, {},
                 {"admission", "invalid-size", "Physical size exceeds the output edge limit"});
-    } else if (m_queue.size() >= QueueLimit) {
-        deliver(lease, {}, {"admission", "deadline", "Image admission queue is full"});
-    } else {
-        auto request = enqueue(lease, spec, Waiting);
-        std::visit([&](auto &&input) { request->source = std::move(input); }, std::move(source));
+        return lease;
     }
+    const auto revision = std::visit(
+        [](const auto &input) -> std::variant<QByteArray, Failure> {
+            if constexpr (std::is_same_v<std::decay_t<decltype(input)>, SourceInput>) {
+                return sourceRevision(input);
+            } else {
+                if (input.error)
+                    return input.error;
+                return input.identity;
+            }
+        },
+        source);
+    if (auto *error = std::get_if<Failure>(&revision)) {
+        deliver(lease, {}, *error);
+        return lease;
+    }
+    const auto epoch = imageStore().epoch();
+    const auto key = displayKey(std::get<QByteArray>(revision), spec, epoch);
+    if (joinEquivalent(lease, key))
+        return lease;
+
+    auto request = makePending(lease, spec, Waiting);
+    request->key = key;
+    request->epoch = epoch;
+    std::visit([&](auto &&input) { request->source = std::move(input); }, std::move(source));
+    m_pending.insert(key, request);
+    if (m_queue.size() < QueueLimit && m_deferred.isEmpty())
+        m_queue.append(request);
+    else
+        m_deferred.append(request);
+    pumpLater();
     return lease;
 }
 
 ImagePipeline::Interest ImagePipeline::requestExplicit(DecodeSpec spec, Done done, Explicit kind) {
+    promoteWaiting();
     if (m_queue.size() >= QueueLimit)
         return {};
     auto lease = listen(std::move(done), false);
-    enqueue(lease, spec, Capturing)->kind = kind;
+    auto request = makePending(lease, spec, Capturing);
+    request->kind = kind;
+    m_queue.append(request);
+    pumpLater();
     return lease;
 }
 
@@ -83,8 +117,8 @@ ImagePipeline::Interest ImagePipeline::listen(Done done, bool visible) {
     return lease;
 }
 
-std::shared_ptr<ImagePipeline::Pending> ImagePipeline::enqueue(const Interest &interest,
-                                                               DecodeSpec spec, Phase phase) {
+std::shared_ptr<ImagePipeline::Pending> ImagePipeline::makePending(const Interest &interest,
+                                                                   DecodeSpec spec, Phase phase) {
     auto request = std::make_shared<Pending>();
     request->spec = spec;
     request->phase = phase;
@@ -92,9 +126,25 @@ std::shared_ptr<ImagePipeline::Pending> ImagePipeline::enqueue(const Interest &i
     request->order = ++m_order;
     request->listeners.append(interest);
     interest->pending = request;
-    m_queue.append(request);
-    pumpLater();
     return request;
+}
+
+bool ImagePipeline::joinEquivalent(const Interest &interest, const QByteArray &key) {
+    if (auto asset = m_assets.value(key).lock()) {
+        deliver(interest, std::move(asset), {});
+        return true;
+    }
+    const auto other = m_pending.value(key);
+    if (!other)
+        return false;
+    if (other->phase != Decoding && other->deadline.hasExpired()) {
+        finish(other, {{}, {}, expired()});
+        return false;
+    }
+    interest->pending = other;
+    other->listeners.append(interest);
+    pumpLater();
+    return true;
 }
 
 void ImagePipeline::setVisible(const Interest &interest, bool visible) {
@@ -120,34 +170,23 @@ void ImagePipeline::opened(const std::shared_ptr<Pending> &request, OpenedSource
         return;
     }
     auto &store = imageStore();
-    request->key =
-        source.identity + '\0' + encode(request->spec) + QByteArray::number(store.epoch());
-    prune();
-    if (auto asset = m_assets.value(request->key).lock()) {
-        finish(request, {}, true, std::move(asset));
-        return;
-    }
-    auto other = m_pending.value(request->key);
-    if (other && other->phase != Decoding && other->deadline.hasExpired()) {
-        finish(other, {{}, {}, expired()});
-        other.reset();
-    }
-    if (other) {
-        other->order = qMin(other->order, request->order);
-        for (const auto &weak : std::as_const(request->listeners)) {
-            if (auto listener = weak.lock()) {
-                listener->pending = other;
-                other->listeners.append(weak);
-            }
+    if (request->key.isEmpty()) {
+        // Explicit thumbnail work reserves a slot before capture, as before.
+        request->epoch = store.epoch();
+        request->key = displayKey(source.identity, request->spec, request->epoch);
+        if (auto interest = request->listeners.front().lock();
+            interest && joinEquivalent(interest, request->key)) {
+            if (auto other = interest->pending.lock(); other && other != request)
+                other->order = qMin(other->order, request->order);
+            remove(request);
+            return;
         }
-        remove(request);
-        return;
+        m_pending.insert(request->key, request);
     }
-    m_pending.insert(request->key, request);
     request->input = std::make_shared<Fd>(std::move(source.fd));
     request->file = source.file;
     request->phase = Ready;
-    if (!store.enabled())
+    if (!store.enabled() || store.epoch() != request->epoch)
         return;
     request->phase = LookingUp;
     store.lookup(std::weak_ptr<const Fd>(request->input), request->spec,
@@ -175,18 +214,68 @@ void ImagePipeline::pumpLater() {
         QMetaObject::invokeMethod(this, &ImagePipeline::pump, Qt::QueuedConnection);
 }
 
+bool ImagePipeline::precedes(const Pending &a, const Pending &b) const {
+    const bool aInRound = a.order <= m_roundEnd, bInRound = b.order <= m_roundEnd;
+    if (aInRound != bInRound)
+        return aInRound;
+    const auto visible = [](const Pending &request) {
+        return std::ranges::any_of(request.listeners, [](const auto &weak) {
+            const auto listener = weak.lock();
+            return listener && listener->visible;
+        });
+    };
+    const bool aVisible = visible(a), bVisible = visible(b);
+    return aVisible == bVisible ? a.order < b.order : aVisible;
+}
+
+void ImagePipeline::advanceRound(const Pending &next) {
+    if (next.order <= m_roundEnd)
+        return;
+    // Keep the round open while older work is waiting or being prepared. New
+    // work can use otherwise idle capacity without extending that round.
+    const auto inRound = [this](const auto &request) {
+        return request->order <= m_roundEnd && request->phase != Capturing &&
+               request->phase != Decoding && request->phase != Finishing;
+    };
+    if (std::ranges::none_of(m_queue, inRound) && std::ranges::none_of(m_deferred, inRound))
+        m_roundEnd = m_order;
+}
+
+void ImagePipeline::expireQueued() {
+    for (const auto *list : {&m_queue, &m_deferred}) {
+        for (const auto &request : QList(*list)) {
+            if (request->phase != Decoding && request->phase != Finishing &&
+                request->deadline.hasExpired())
+                finish(request, {{}, {}, expired()});
+        }
+    }
+}
+
+void ImagePipeline::promoteWaiting() {
+    while (m_queue.size() < QueueLimit && !m_deferred.isEmpty()) {
+        auto next = std::ranges::min_element(
+            m_deferred, [this](const auto &a, const auto &b) { return precedes(*a, *b); });
+        auto request = *next;
+        if (request->deadline.hasExpired()) {
+            finish(request, {{}, {}, expired()});
+        } else {
+            advanceRound(*request);
+            m_deferred.erase(next);
+            m_queue.append(std::move(request));
+        }
+    }
+}
+
 void ImagePipeline::pump() {
     // Start preparation only against an idle helper slot. This leaves queued
     // sources eligible for visibility reordering until a slot is available,
     // keeps sealed snapshots bounded, and avoids pre-staging hidden work.
     constexpr int StagedLimit = 4;
-    for (const auto &request : QList(m_queue)) {
-        if (request->phase != Decoding && request->phase != Finishing &&
-            request->deadline.hasExpired())
-            finish(request, {{}, {}, expired()});
-    }
+    expireQueued();
+    prune();
     bool sourceBusy = false;
     for (;;) {
+        promoteWaiting();
         const auto reservations = std::ranges::count_if(m_queue, [](const auto &request) {
             return request->phase == Preparing || request->phase == LookingUp ||
                    request->phase == Ready;
@@ -202,7 +291,6 @@ void ImagePipeline::pump() {
                               (capacity == Pool::Admission::Exhausted && !reservations);
         const bool canDecode = capacity != Pool::Admission::Busy;
         std::shared_ptr<Pending> next;
-        bool nextVisible = false;
         for (const auto &candidate : std::as_const(m_queue)) {
             const bool alreadyOpen = std::holds_alternative<OpenedSource>(candidate->source);
             const bool provider = std::holds_alternative<ProviderSnapshot>(candidate->source);
@@ -214,18 +302,12 @@ void ImagePipeline::pump() {
                    : provider  ? (canDecode || candidate->kind == Explicit::RetainOriginal)
                                : canStage && !sourceBusy)))
                 continue;
-            const bool visible = std::ranges::any_of(candidate->listeners, [](const auto &weak) {
-                const auto listener = weak.lock();
-                return listener && listener->visible;
-            });
-            if (!next || visible > nextVisible ||
-                (visible == nextVisible && candidate->order < next->order)) {
+            if (!next || precedes(*candidate, *next))
                 next = candidate;
-                nextVisible = visible;
-            }
         }
         if (!next)
             break;
+        advanceRound(*next);
         if (next->deadline.hasExpired()) {
             finish(next, {{}, {}, expired()});
         } else if (next->phase == Ready) {
@@ -262,10 +344,12 @@ void ImagePipeline::pump() {
     }
     qint64 remaining = m_waitMs;
     bool hasDeadline = false;
-    for (const auto &request : std::as_const(m_queue)) {
-        if (request->phase != Decoding && request->phase != Finishing) {
-            hasDeadline = true;
-            remaining = qMin(remaining, request->deadline.remainingTime());
+    for (const auto *list : {&m_queue, &m_deferred}) {
+        for (const auto &request : std::as_const(*list)) {
+            if (request->phase != Decoding && request->phase != Finishing) {
+                hasDeadline = true;
+                remaining = qMin(remaining, request->deadline.remainingTime());
+            }
         }
     }
     if (hasDeadline)
@@ -309,7 +393,7 @@ void ImagePipeline::submit(const std::shared_ptr<Pending> &request) {
 }
 
 void ImagePipeline::remove(const std::shared_ptr<Pending> &request) {
-    if (!m_queue.removeOne(request))
+    if (!m_queue.removeOne(request) && !m_deferred.removeOne(request))
         return;
     if (m_pending.value(request->key) == request)
         m_pending.remove(request->key);

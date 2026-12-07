@@ -64,6 +64,7 @@ private:
         std::shared_ptr<Fd> input;
         DecodeSpec spec;
         QDeadlineTimer deadline;
+        quint64 epoch = 0;
         Phase phase = Waiting;
         quint64 order = 0;
         int ticket = 0;
@@ -76,7 +77,12 @@ private:
         std::optional<struct stat> file;
     };
     Interest listen(Done done, bool visible);
-    std::shared_ptr<Pending> enqueue(const Interest &interest, DecodeSpec spec, Phase phase);
+    std::shared_ptr<Pending> makePending(const Interest &interest, DecodeSpec spec, Phase phase);
+    bool joinEquivalent(const Interest &interest, const QByteArray &key);
+    void expireQueued();
+    void promoteWaiting();
+    bool precedes(const Pending &a, const Pending &b) const;
+    void advanceRound(const Pending &next);
     void opened(const std::shared_ptr<Pending> &request, OpenedSource source);
     void remove(const std::shared_ptr<Pending> &request);
     void finish(const std::shared_ptr<Pending> &request, Decoded decoded, bool hit = false,
@@ -93,9 +99,11 @@ private:
     QTimer m_deadline;
     QHash<QByteArray, std::shared_ptr<Pending>> m_pending;
     QList<std::shared_ptr<Pending>> m_queue;
+    QList<std::shared_ptr<Pending>> m_deferred;
     QHash<QByteArray, std::weak_ptr<const ImageAsset>> m_assets;
     bool m_scheduled = false;
     quint64 m_order = 0;
+    quint64 m_roundEnd = 0;
     quint64 m_submissions = 0;
 };
 

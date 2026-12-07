@@ -39,6 +39,7 @@ private slots:
     void textureOutcome();
     void idleBatchBacking();
     void burst();
+    void displayAdmission();
     void animation();
     void cachePolicy();
 };
@@ -1014,6 +1015,70 @@ void ItemTest::burst() {
                              15000);
     for (const auto &item : items)
         QVERIFY2(item->status() == Imv::ImvImage::Ready, qPrintable(item->errorCode()));
+}
+
+void ItemTest::displayAdmission() {
+    using namespace Imv;
+    QQuickWindow window;
+    window.resize(16 * 17, 8 * 9);
+    window.show();
+    QTRY_VERIFY(window.isExposed());
+    auto &pipeline = imagePipeline();
+    const auto before = pipeline.submissions();
+    QList<ImagePipeline::Interest> jobs;
+    for (int i = 0; i < ImagePipeline::QueueLimit; ++i) {
+        auto job = pipeline.requestExplicit({}, [](Asset, Failure) {});
+        QVERIFY(job);
+        jobs.append(std::move(job));
+    }
+
+    const auto count = ImagePipeline::QueueLimit + 9;
+    const auto svg = QUrl::fromLocalFile(IMV_FIXTURES "/palette.svg");
+    const auto makeItem = [&](int i, QUrl source) {
+        auto item = std::make_unique<ImvImage>(window.contentItem());
+        item->setPosition({qreal(i % 17 * 16), qreal(i / 17 * 8)});
+        item->setSize({16, 8});
+        item->setPlaying(false);
+        item->setTint(i % 2 ? Qt::blue : Qt::cyan);
+        item->setSource(source);
+        return item;
+    };
+    std::vector<std::unique_ptr<ImvImage>> items;
+    QList<ImvImage::Status> updates;
+    for (int i = 0; i < count; ++i) {
+        auto item = makeItem(i, svg);
+        connect(item.get(), &ImvImage::statusChanged, &window,
+                [&updates, ptr = item.get()] { updates.append(ptr->status()); });
+        items.push_back(std::move(item));
+    }
+    auto withdrawn = makeItem(count, QUrl::fromLocalFile(IMV_FIXTURES "/palette.png"));
+    auto changed = makeItem(count + 1, withdrawn->source());
+    QSignalSpy frames(&window, &QQuickWindow::frameSwapped);
+    QTRY_VERIFY(!frames.isEmpty()); // all scheduled polishes have run
+    QCoreApplication::sendPostedEvents(&pipeline, QEvent::MetaCall);
+    for (const auto &item : items)
+        QVERIFY2(item->status() == ImvImage::Loading, qPrintable(item->errorCode()));
+    QCOMPARE(withdrawn->status(), ImvImage::Loading);
+    QCOMPARE(changed->status(), ImvImage::Loading);
+    QCOMPARE(pipeline.submissions(), before);
+
+    withdrawn.reset();
+    changed->setSource(svg);
+    jobs.removeLast();
+    QTRY_VERIFY(std::ranges::all_of(
+        items, [](const auto &item) { return item->status() == ImvImage::Ready; }));
+    QTRY_COMPARE(changed->status(), ImvImage::Ready);
+    QCOMPARE(changed->sourceInfo().value("format").toString(), "svg");
+    QCOMPARE(updates.size(), count);
+    QVERIFY(std::ranges::all_of(updates, [](auto status) { return status == ImvImage::Ready; }));
+    QCOMPARE(pipeline.submissions(), before + 1);
+    const auto frame = window.grabWindow();
+    QVERIFY(!frame.isNull());
+    const auto scale = frame.devicePixelRatio();
+    for (int i = 0; i < count; ++i)
+        QCOMPARE(
+            frame.pixelColor(qRound((i % 17 * 16 + 3) * scale), qRound((i / 17 * 8 + 4) * scale)),
+            QColor(i % 2 ? Qt::blue : Qt::cyan));
 }
 
 void ItemTest::animation() {

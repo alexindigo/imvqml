@@ -72,9 +72,281 @@ private:
     Frame next;
 };
 
+class HeldImageChild : public Child {
+public:
+    void start() override {}
+    void terminate() override { reportExit(); }
+    Io send(const Frame &request) override {
+        DecodeSpec spec;
+        if (pending || !decode(request.body, spec) || spec.mode != DecodeSpec::Pixels)
+            return Io::Error;
+        const auto report = DecodeReport{DecodeCode::Ok, {"svg", {8, 4}}, {8, 4}};
+        const auto fd = request.fds.at(1).get();
+        const QByteArray rgba = QByteArray::fromHex("ff0000ff").repeated(8 * 4);
+        if (::pwrite(fd, rgba.constData(), rgba.size(), 0) != rgba.size() ||
+            !sealPixelOutput(fd, report.outputBytes()))
+            return Io::Error;
+        reply = {Kind::Reply, request.serial, encode(report), {}};
+        if (held)
+            pending = true;
+        else
+            emit readable();
+        return Io::Ok;
+    }
+    Io receive(Frame &frame) override {
+        frame = std::exchange(reply, {});
+        return Io::Ok;
+    }
+    void release() {
+        held = false;
+        releaseOne();
+    }
+    void releaseOne() {
+        if (std::exchange(pending, false))
+            emit readable();
+    }
+    bool pending = false;
+
+private:
+    bool held = true;
+    Frame reply;
+};
+
 class PipelineTest : public QObject {
     Q_OBJECT
 private slots:
+    void sharedDisplayAdmission() {
+        HeldImageChild *child = nullptr;
+        Pool pool(
+            [&] {
+                auto process = std::make_unique<HeldImageChild>();
+                child = process.get();
+                return process;
+            },
+            1, 256);
+        ImagePipeline pipeline(pool);
+        const auto url = QUrl::fromLocalFile(IMV_FIXTURES "/palette.svg");
+        const auto spec = DecodeSpec{DecodeSpec::Pixels, {8, 4}};
+        QList<Asset> delivered;
+        const auto done = [&](Asset asset, Failure failure) {
+            QVERIFY2(!failure, qPrintable(failure.detail));
+            QVERIFY(asset);
+            QCOMPARE(asset->pixels.pixelColor(2, 2), QColor(Qt::red));
+            delivered.append(std::move(asset));
+        };
+        const auto request = [&] {
+            return pipeline.request(SourceInput(std::get<CapturedSource>(captureSource(url))), spec,
+                                    done);
+        };
+        QList<ImagePipeline::Interest> listeners;
+        const auto count = ImagePipeline::QueueLimit + 9;
+        for (int i = 0; i < count; ++i)
+            listeners.append(request());
+        listeners.removeLast();
+        QTRY_VERIFY(child && child->pending);
+        QCOMPARE(delivered.size(), 0);
+        QCOMPARE(pipeline.submissions(), 1u);
+        QList<ImagePipeline::Interest> reservations;
+        for (int i = 1; i < ImagePipeline::QueueLimit; ++i) {
+            auto other = pipeline.requestExplicit(spec, [](Asset, Failure) {});
+            QVERIFY(other);
+            reservations.append(std::move(other));
+        }
+        QVERIFY(!pipeline.requestExplicit(spec, [](Asset, Failure) {}));
+        listeners.append(request()); // joins an admitted decode even though the queue is full
+        child->release();
+        QTRY_COMPARE(delivered.size(), count);
+        QCOMPARE(pipeline.submissions(), 1u);
+        auto lastSlot = pipeline.requestExplicit(spec, [](Asset, Failure) {});
+        QVERIFY(lastSlot);
+        QVERIFY(!pipeline.requestExplicit(spec, [](Asset, Failure) {}));
+        listeners.append(request()); // a live asset also bypasses the full queue
+        QTRY_COMPARE(delivered.size(), count + 1);
+        QCOMPARE(pipeline.submissions(), 1u);
+        for (const auto &asset : std::as_const(delivered))
+            QCOMPARE(asset.get(), delivered.front().get());
+    }
+
+    void distinctDisplayAdmission() {
+        HeldImageChild *child = nullptr;
+        Pool pool(
+            [&] {
+                auto process = std::make_unique<HeldImageChild>();
+                child = process.get();
+                return process;
+            },
+            1, 256);
+        ImagePipeline pipeline(pool);
+        const auto spec = DecodeSpec{DecodeSpec::Pixels, {8, 4}};
+        QList<ImagePipeline::Interest> jobs;
+        for (int i = 0; i < ImagePipeline::QueueLimit; ++i) {
+            auto job = pipeline.requestExplicit(spec, [](Asset, Failure) {});
+            QVERIFY(job);
+            jobs.append(std::move(job));
+        }
+        QVERIFY(!pipeline.requestExplicit(spec, [](Asset, Failure) {}));
+        QList<ImagePipeline::Interest> listeners;
+        QList<int> ready;
+        QList<int> failed;
+        const auto count = ImagePipeline::QueueLimit + 5;
+        for (int i = 0; i < count; ++i)
+            listeners.append(pipeline.request(
+                SourceInput(QByteArray::number(i)), spec,
+                [&, i](Asset asset, Failure failure) {
+                    if (failure)
+                        failed.append(i);
+                    QVERIFY2(!failure, qPrintable(failure.detail));
+                    QVERIFY(asset);
+                    QCOMPARE(asset->pixels.pixelColor(2, 2), QColor(Qt::red));
+                    ready.append(i);
+                },
+                i >= 2 && i <= 4));
+        pipeline.setVisible(listeners[1], true);
+        listeners[2].reset();
+        QCoreApplication::sendPostedEvents(&pipeline, QEvent::MetaCall);
+        QCoreApplication::sendPostedEvents(&pipeline, QEvent::MetaCall);
+        QVERIFY(ready.isEmpty());
+        QVERIFY(failed.isEmpty());
+        QCOMPARE(pipeline.submissions(), 0u);
+        jobs.removeLast();
+        QTRY_VERIFY(child && child->pending);
+        QCOMPARE(pipeline.submissions(), 1u);
+        QVERIFY(!pipeline.requestExplicit(spec, [](Asset, Failure) {}));
+        child->release();
+        QTRY_COMPARE(ready.size(), count - 1);
+        QList<int> expected{1, 3, 4, 0};
+        for (int i = 5; i < count; ++i)
+            expected.append(i);
+        QCOMPARE(ready, expected);
+        QVERIFY(failed.isEmpty());
+        QCOMPARE(pipeline.submissions(), quint64(count - 1));
+        QVERIFY(pipeline.requestExplicit(spec, [](Asset, Failure) {}));
+    }
+
+    void displayFairness_data() {
+        QTest::addColumn<bool>("full");
+        QTest::newRow("dispatch") << false;
+        QTest::newRow("promotion") << true;
+    }
+
+    void displayFairness() {
+        QFETCH(bool, full);
+        HeldImageChild *child = nullptr;
+        Pool pool(
+            [&] {
+                auto process = std::make_unique<HeldImageChild>();
+                child = process.get();
+                return process;
+            },
+            1, 256);
+        ImagePipeline pipeline(pool);
+        const auto spec = DecodeSpec{DecodeSpec::Pixels, {8, 4}};
+        QList<ImagePipeline::Interest> jobs;
+        if (full) {
+            for (int i = 0; i < ImagePipeline::QueueLimit; ++i) {
+                auto job = pipeline.requestExplicit(spec, [](Asset, Failure) {});
+                QVERIFY(job);
+                jobs.append(std::move(job));
+            }
+        }
+        QList<int> ready;
+        QList<ImagePipeline::Interest> displays;
+        const auto enqueue = [&](int id, bool visible) {
+            displays.append(pipeline.request(
+                SourceInput(QByteArray::number(id)), spec,
+                [&, id](Asset asset, Failure failure) {
+                    QVERIFY2(!failure, qPrintable(failure.detail));
+                    QVERIFY(asset);
+                    ready.append(id);
+                },
+                visible));
+        };
+        enqueue(0, false);
+        enqueue(1, true);
+        enqueue(2, false);
+        if (full)
+            jobs.removeLast();
+        QTRY_VERIFY(child && child->pending);
+
+        // Keep visible work queued at each capacity release. The first cohort
+        // still finishes visible-first, then FIFO, before the new arrivals.
+        const QList<int> expected{1, 0, 2};
+        for (qsizetype i = 0; i < expected.size(); ++i) {
+            enqueue(int(i) + 3, true);
+            child->releaseOne();
+            QTRY_COMPARE(ready.size(), i + 1);
+            QCOMPARE(ready.back(), expected.at(i));
+            QTRY_VERIFY(child->pending);
+        }
+        child->release();
+        QTRY_COMPARE(ready, (QList<int>{1, 0, 2, 3, 4, 5}));
+    }
+
+    void saturatedDisplayDeadline() {
+        Pool pool;
+        ImagePipeline pipeline(pool, nullptr, 100);
+        const auto spec = DecodeSpec{DecodeSpec::Pixels, {8, 4}};
+        QList<ImagePipeline::Interest> jobs;
+        for (int i = 0; i < ImagePipeline::QueueLimit; ++i)
+            jobs.append(pipeline.requestExplicit(spec, [](Asset, Failure) {}));
+        auto failure = Failure{};
+        auto interest = pipeline.request(SourceInput(QByteArray("wait")), spec,
+                                         [&](Asset, Failure error) { failure = std::move(error); });
+        auto invalid = Failure{};
+        auto refused =
+            pipeline.request(SourceInput(QByteArray("invalid")), {DecodeSpec::Pixels, {1, 99999}},
+                             [&](Asset, Failure error) { invalid = std::move(error); });
+        QCoreApplication::sendPostedEvents(&pipeline, QEvent::MetaCall);
+        QVERIFY(!failure);
+        QCOMPARE(invalid.code, "invalid-size");
+        QTRY_VERIFY(failure);
+        QCOMPARE(failure.stage, "admission");
+        QCOMPARE(failure.code, "deadline");
+        QCOMPARE(failure.detail, "Image admission deadline expired");
+        QCOMPARE(pipeline.submissions(), 0u);
+    }
+
+    void displayKeysSeparateRevisions() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("source.svg");
+        QVERIFY(QFile::copy(IMV_FIXTURES "/palette.svg", path));
+        const auto url = QUrl::fromLocalFile(path);
+        Pool pool;
+        ImagePipeline pipeline(pool);
+        const auto spec = DecodeSpec{DecodeSpec::Pixels, {32, 16}};
+        auto cover = spec;
+        cover.scale = DecodeSpec::Cover;
+        auto larger = spec;
+        larger.bounds *= 2;
+        std::array<Asset, 6> assets;
+        const auto request = [&](int index, DecodeSpec spec) {
+            return pipeline.request(SourceInput(std::get<CapturedSource>(captureSource(url))), spec,
+                                    [&, index](Asset asset, Failure failure) {
+                                        QVERIFY2(!failure, qPrintable(failure.detail));
+                                        assets[index] = std::move(asset);
+                                    });
+        };
+        auto first = request(0, spec);
+        auto same = request(1, spec);
+        auto scaled = request(2, larger);
+        auto fitted = request(3, cover);
+        // These requests have not been staged. Policy changes must not let the
+        // new subscriber join work captured under the previous epoch.
+        imageStore().configure({}, ImageStore::DefaultBudget, false);
+        auto epoch = request(4, spec);
+        QVERIFY(QFile::rename(path, dir.filePath("previous.svg")));
+        QVERIFY(QFile::copy(IMV_FIXTURES "/palette.svg", path));
+        auto revision = request(5, spec);
+        QTRY_VERIFY(std::ranges::all_of(assets, [](const Asset &asset) { return bool(asset); }));
+        QCOMPARE(assets[0], assets[1]);
+        QCOMPARE(assets[2]->pixels.size(), larger.bounds);
+        for (int i = 2; i < int(assets.size()); ++i)
+            for (int j = 0; j < i; ++j)
+                QVERIFY(assets[i] != assets[j]);
+        QCOMPARE(pipeline.submissions(), 5u);
+    }
+
     void backpressure() {
         PixelChild *child = nullptr;
         Pool pool(

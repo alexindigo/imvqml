@@ -206,6 +206,17 @@ bool sameContentStat(const struct stat &a, const struct stat &b) {
            a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
 }
 
+QByteArray fileRevision(const struct stat &info) {
+    const auto number = [](auto value) { return QByteArray::number(value); };
+    return "file/" + number(info.st_dev) + '/' + number(info.st_ino) + '/' + number(info.st_size) +
+           '/' + number(info.st_mtim.tv_sec) + '/' + number(info.st_mtim.tv_nsec) + '/' +
+           number(info.st_ctim.tv_sec) + '/' + number(info.st_ctim.tv_nsec);
+}
+
+QByteArray byteRevision(const QByteArray &bytes) {
+    return "bytes/" + QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex();
+}
+
 OpenedSource materialize(const CapturedSource &source) {
     if (!source.fd)
         return openData(source.data, source.limit);
@@ -215,11 +226,7 @@ OpenedSource materialize(const CapturedSource &source) {
     struct stat before{};
     if (::fstat(fd.get(), &before) || !sameContentStat(info, before))
         return fail("open", "unreadable", "Source was modified before snapshot");
-    const auto number = [](auto value) { return QByteArray::number(value); };
-    auto identity = "file/" + number(info.st_dev) + '/' + number(info.st_ino) + '/' +
-                    number(info.st_size) + '/' + number(info.st_mtim.tv_sec) + '/' +
-                    number(info.st_mtim.tv_nsec) + '/' + number(info.st_ctim.tv_sec) + '/' +
-                    number(info.st_ctim.tv_nsec);
+    auto identity = fileRevision(info);
     // A disk video can be arbitrarily large. Only the helper identifies and
     // streams over-limit files; it never sends an unsealed input to an image
     // reader. The persistent store already skips hashing over-limit inputs.
@@ -255,6 +262,23 @@ OpenedSource materialize(const CapturedSource &source) {
 }
 } // namespace
 
+std::variant<QByteArray, Failure> sourceRevision(const SourceInput &input) {
+    if (auto *bytes = std::get_if<QByteArray>(&input))
+        return byteRevision(*bytes);
+    const auto &captured = std::get<CapturedSource>(input);
+    if (!captured.fd) {
+        // Identify the immutable encoded input, not a decoded byte snapshot.
+        // Differently encoded URLs can still share the content-based disk cache.
+        return "data/" +
+               QCryptographicHash::hash(captured.data.toEncoded(), QCryptographicHash::Sha256)
+                   .toHex();
+    }
+    struct stat current{};
+    if (::fstat(captured.fd->get(), &current) || !sameContentStat(captured.file, current))
+        return Failure{"open", "unreadable", "Source was modified before snapshot"};
+    return fileRevision(captured.file);
+}
+
 OpenedSource openSource(const QUrl &url) {
     const auto source = captureSource(url);
     if (const auto *error = std::get_if<Failure>(&source))
@@ -270,9 +294,7 @@ OpenedSource openSource(const QByteArray &bytes) {
     if (!fd || !writeAll(fd.get(), bytes.constData(), bytes.size()) ||
         ::fcntl(fd.get(), F_ADD_SEALS, MemfdSeals) < 0)
         return fail("open", "unreadable", "Could not materialize the immutable byte source");
-    return {std::move(fd),
-            "bytes/" + QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex(),
-            {}};
+    return {std::move(fd), byteRevision(bytes), {}};
 }
 
 std::shared_ptr<void> prepareSource(SourceInput &input, SourceReady ready) {

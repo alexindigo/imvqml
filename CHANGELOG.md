@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.10] - 2026-12-07
+
+### Fix
+
+Idle image items no longer hold files open, so large icon catalogs leave
+descriptors available for other work, such as installing plugins. If a file
+is replaced before decoding starts, the item rechecks the source instead of
+decoding the new bytes under the old identity.
+
+- Stop holding idle image source descriptors (`343b0d0`, merged in `c430f57`).
+
 ## [0.1.9] - 2026-12-06
 
 ### Fix

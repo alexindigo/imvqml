@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.9] - 2026-12-06
+
+### Fix
+
+Large bursts of icons no longer fail just because the image queue is full.
+Matching display requests share work before taking a queue slot; distinct
+display requests wait in Loading until admitted or until their deadline expires.
+Scheduling favors visible work without starving older requests, and explicit
+image jobs still return Busy synchronously at capacity.
+
+- Coalesce display requests before admission (`b0b6c96`, merged in `1cbbbc0`).
+
 ## [0.1.8] - 2026-12-04
 
 ### Fix

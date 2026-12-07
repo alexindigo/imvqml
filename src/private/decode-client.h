@@ -37,21 +37,31 @@ QString localPath(const QUrl &url);
 enum class SourceLimit { Decode, Strict };
 struct CapturedSource {
     QUrl data;
-    std::shared_ptr<const Fd> fd;
+    QByteArray path;
+    struct stat file{};
+};
+using CaptureResult = std::variant<CapturedSource, Failure>;
+CaptureResult captureSource(const QUrl &url);
+inline constexpr auto SourceChanged = "source-changed";
+
+// Explicit jobs promise to keep the opened file even if its path is replaced.
+struct OwnedSource {
+    QUrl data;
+    Fd fd;
     struct stat file{};
     SourceLimit limit = SourceLimit::Decode;
 };
-using CaptureResult = std::variant<CapturedSource, Failure>;
-CaptureResult captureSource(const QUrl &url, SourceLimit limit = SourceLimit::Decode);
+std::variant<OwnedSource, Failure> captureOwnedSource(const QUrl &url,
+                                                      SourceLimit limit = SourceLimit::Decode);
 OpenedSource openSource(const QUrl &url);
 OpenedSource openSource(const QByteArray &bytes);
 using SourceInput = std::variant<QByteArray, CapturedSource>;
-// The captured revision is available without preparing a sealed snapshot.
-std::variant<QByteArray, Failure> sourceRevision(const SourceInput &input);
+QByteArray sourceRevision(const SourceInput &input);
+using StagingInput = std::variant<SourceInput, OwnedSource>;
 using SourceReady = std::function<void(OpenedSource)>;
 // Empty means admission was busy; destroying a live handle revokes delivery
 // and releases a source that has not entered the worker yet.
-std::shared_ptr<void> prepareSource(SourceInput &input, SourceReady ready);
+std::shared_ptr<void> prepareSource(StagingInput &input, SourceReady ready);
 void onSourceCapacity(QObject *receiver, std::function<void()> released);
 Pool &decoderPool();
 Fd duplicateSource(const Fd &fd);

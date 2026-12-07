@@ -14,6 +14,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 #include <array>
+#include <dirent.h>
 #include <imvqml/imvimagejob.h>
 
 class ItemTest : public QObject {
@@ -40,6 +41,8 @@ private slots:
     void idleBatchBacking();
     void burst();
     void displayAdmission();
+    void idleDescriptors();
+    void replacedBeforeStaging();
     void animation();
     void cachePolicy();
 };
@@ -1079,6 +1082,107 @@ void ItemTest::displayAdmission() {
         QCOMPARE(
             frame.pixelColor(qRound((i % 17 * 16 + 3) * scale), qRound((i / 17 * 8 + 4) * scale)),
             QColor(i % 2 ? Qt::blue : Qt::cyan));
+}
+
+namespace {
+qsizetype descriptorCount(DIR *directory) {
+    ::rewinddir(directory);
+    qsizetype count = 0;
+    while (const auto *entry = ::readdir(directory))
+        count += entry->d_name[0] != '.';
+    return count;
+}
+} // namespace
+
+void ItemTest::idleDescriptors() {
+    using namespace Imv;
+    constexpr int Joined = 1000, Distinct = 300, Columns = 50;
+    QQuickWindow window;
+    window.resize(8 * Columns, 4 * ((Joined + Distinct) / Columns));
+    window.show();
+    QTRY_VERIFY(window.isExposed());
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString fixture = IMV_FIXTURES "/palette.svg";
+    QList<QUrl> sources(Joined, QUrl::fromLocalFile(fixture));
+    for (int i = 0; i < Distinct; ++i) {
+        const auto path = dir.filePath(QString::number(i) + ".svg");
+        QVERIFY(QFile::copy(fixture, path));
+        sources.append(QUrl::fromLocalFile(path));
+    }
+    // Keep the counting handle open so EMFILE does not hide the red count.
+    const auto closeDirectory = [](DIR *directory) { ::closedir(directory); };
+    const std::unique_ptr<DIR, decltype(closeDirectory)> descriptors(::opendir("/proc/self/fd"),
+                                                                     closeDirectory);
+    QVERIFY(descriptors);
+    const auto baseline = descriptorCount(descriptors.get());
+    QVERIFY(baseline > 0);
+    // One snapshot per staged request, plus two source workers and transport
+    // FDs. Use the admission queue as a conservative ceiling for staging.
+    const auto bound = baseline + ImagePipeline::QueueLimit + 16;
+    qsizetype peak = baseline;
+    int ready = 0, failed = 0;
+    std::vector<std::unique_ptr<ImvImage>> items;
+    for (int i = 0; i < Joined + Distinct; ++i) {
+        auto item = std::make_unique<ImvImage>(window.contentItem());
+        item->setPosition({qreal(i % Columns * 8), qreal(i / Columns * 4)});
+        item->setSize({8, 4});
+        item->setAnimate(false);
+        connect(item.get(), &ImvImage::statusChanged, &window, [&, ptr = item.get()] {
+            if (ptr->status() == ImvImage::Ready)
+                ++ready;
+            else if (ptr->status() == ImvImage::Failed)
+                ++failed;
+            peak = qMax(peak, descriptorCount(descriptors.get()));
+        });
+        item->setSource(sources.at(i));
+        items.push_back(std::move(item));
+    }
+    const auto captured = descriptorCount(descriptors.get());
+    QVERIFY2(captured < bound,
+             qPrintable(QStringLiteral("capture: %1 FDs, bound %2").arg(captured).arg(bound)));
+    QTRY_COMPARE_WITH_TIMEOUT(ready + failed, Joined + Distinct, 15000);
+    QCOMPARE(ready, Joined + Distinct);
+    const auto settled = descriptorCount(descriptors.get());
+    qInfo() << "FDs: baseline" << baseline << "captured" << captured << "sampled peak" << peak
+            << "settled" << settled << "bound" << bound;
+    QVERIFY(peak < bound);
+    QVERIFY(settled < bound);
+}
+
+void ItemTest::replacedBeforeStaging() {
+    using namespace Imv;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto path = dir.filePath("source.svg");
+    const auto writeSvg = [&](const QByteArray &color) {
+        QFile file(path);
+        const auto bytes =
+            QByteArray(R"(<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">)"
+                       R"(<rect width="16" height="16" fill=")") +
+            color + "\"/></svg>";
+        return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.flush();
+    };
+    QVERIFY(writeSvg("red"));
+    QQuickWindow window;
+    window.resize(32, 32);
+    ImvImage item(window.contentItem());
+    item.setAnimate(false);
+    QList<ImvImage::Status> states;
+    connect(&item, &ImvImage::statusChanged, &window, [&] { states.append(item.status()); });
+    const auto before = imagePipeline().submissions();
+    item.setSource(QUrl::fromLocalFile(path));
+    QVERIFY(QFile::rename(path, dir.filePath("old.svg")));
+    QVERIFY(writeSvg("lime"));
+    item.setSize({16, 16});
+    window.show();
+    QTRY_COMPARE(item.status(), ImvImage::Ready);
+    QCOMPARE(states, (QList{ImvImage::Loading, ImvImage::Ready}));
+    QCOMPARE(imagePipeline().submissions(), before + 1);
+    const auto frame = window.grabWindow();
+    QVERIFY(!frame.isNull());
+    const auto center = qRound(8 * frame.devicePixelRatio());
+    QCOMPARE(frame.pixelColor(center, center), QColor(Qt::green));
 }
 
 void ItemTest::animation() {

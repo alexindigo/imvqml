@@ -335,6 +335,11 @@ private slots:
         // new subscriber join work captured under the previous epoch.
         imageStore().configure({}, ImageStore::DefaultBudget, false);
         auto epoch = request(4, spec);
+        // Keep the first revision's assets live so replacement must not reuse
+        // one. A display request no longer leases the file before staging.
+        QTRY_VERIFY(std::ranges::all_of(assets.begin(), assets.begin() + 5,
+                                        [](const Asset &asset) { return bool(asset); }));
+        QCOMPARE(pipeline.submissions(), 4u);
         QVERIFY(QFile::rename(path, dir.filePath("previous.svg")));
         QVERIFY(QFile::copy(IMV_FIXTURES "/palette.svg", path));
         auto revision = request(5, spec);
@@ -345,6 +350,50 @@ private slots:
             for (int j = 0; j < i; ++j)
                 QVERIFY(assets[i] != assets[j]);
         QCOMPARE(pipeline.submissions(), 5u);
+    }
+
+    void replacedBeforeStaging() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("source.svg");
+        QVERIFY(QFile::copy(IMV_FIXTURES "/palette.svg", path));
+        const auto url = QUrl::fromLocalFile(path);
+        Pool pool;
+        ImagePipeline pipeline(pool);
+        const auto spec = DecodeSpec{DecodeSpec::Pixels, {32, 16}};
+        Asset staleAsset;
+        Failure staleError;
+        int staleDeliveries = 0;
+        auto stale = pipeline.request(SourceInput(std::get<CapturedSource>(captureSource(url))),
+                                      spec, [&](Asset asset, Failure error) {
+                                          ++staleDeliveries;
+                                          staleAsset = std::move(asset);
+                                          staleError = std::move(error);
+                                      });
+        // Replace the path before the event loop can stage the first request.
+        // Use the same payload and mtime to isolate the change in file identity.
+        const auto original = dir.filePath("old.svg");
+        QVERIFY(QFile::rename(path, original));
+        QVERIFY(QFile::copy(original, path));
+        QFile replacement(path);
+        QVERIFY(replacement.open(QIODevice::ReadOnly));
+        const auto modified = QFileInfo(original).lastModified();
+        QVERIFY(replacement.setFileTime(modified, QFileDevice::FileModificationTime));
+        replacement.close();
+        QTRY_COMPARE(staleDeliveries, 1);
+        QCOMPARE(staleError.code, "source-changed");
+        QVERIFY(!staleAsset);
+        QCOMPARE(pipeline.submissions(), 0u);
+
+        Asset fresh;
+        auto current = pipeline.request(SourceInput(std::get<CapturedSource>(captureSource(url))),
+                                        spec, [&](Asset asset, Failure error) {
+                                            QVERIFY2(!error, qPrintable(error.detail));
+                                            fresh = std::move(asset);
+                                        });
+        QTRY_VERIFY(fresh);
+        QCOMPARE(pipeline.submissions(), 1u);
+        QCOMPARE(staleDeliveries, 1);
     }
 
     void backpressure() {

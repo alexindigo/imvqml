@@ -137,10 +137,10 @@ struct ImvImageJob::State {
             }
         } else {
             auto capture =
-                captureSource(url, retaining ? SourceLimit::Strict : SourceLimit::Decode);
+                captureOwnedSource(url, retaining ? SourceLimit::Strict : SourceLimit::Decode);
             if (auto *error = std::get_if<Failure>(&capture))
                 return refuse(std::move(*error));
-            pipeline.captured(job->interest, std::get<CapturedSource>(std::move(capture)));
+            pipeline.captured(job->interest, std::get<OwnedSource>(std::move(capture)));
         }
         job->id = ++lastId;
         jobs.insert(job->id, job);
